@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from .config import Settings
 from .journal import EventJournal, JournalError
 from .plans import PlanStore
+from .signal_layer import dashboard_signal_payload
 
 
 ROLES = [
@@ -186,6 +187,14 @@ def _activity_summary(event: dict[str, Any]) -> str:
             f"纸面结算（非真实成交）· 净盈亏 {payload.get('net_pnl_usdc', '未知')} USDC"
             f" · 费用 {payload.get('fee_debit_usdc', '未知')} USDC"
         )
+    if kind == "signal_scan":
+        return f"信号扫描 · 池 {payload.get('pools_scanned', 0)} · 通过 {payload.get('pools_passed_age_liquidity', 0)} · 入围 {payload.get('shortlist_count', 0)}"
+    if kind == "signal_score":
+        return f"信号评分 {payload.get('ticker_display_only') or '未命名代币'} · {payload.get('score')} / 100 · CHALLENGER {payload.get('challenger_decision')}"
+    if kind == "paper_position_opened":
+        return f"纸面模拟仓建立 · mint {payload.get('mint')} · 扣款 {payload.get('entry_debit_usdc')} USDC"
+    if kind == "paper_position_closed":
+        return f"纸面模拟仓退出 · {payload.get('exit_reason')} · 净盈亏 {payload.get('net_pnl_usdc')} USDC"
     return str(payload.get("reason") or payload.get("status") or kind or "事件已记录")[:240]
 
 
@@ -233,8 +242,9 @@ def build_dashboard_payload(journal: EventJournal, settings: Settings | None = N
         "performance": metrics,
         "roles": _role_statuses(events, integrity.get("ok") is True, refreshed),
         "market": market,
+        "signals": dashboard_signal_payload(events, settings=settings),
         "activity": activity,
-        "data_notice": "指标只按日志中完整的纸面结算结果计算；合成夹具不计入；缺失结果不估算。看板的自动刷新不拉取市场，市场需由 observe/monitor 写入日志。",
+        "data_notice": "指标只按日志中完整的纸面结算结果计算；合成夹具不计入；缺失结果不估算。看板的自动刷新只读本地日志，不拉取市场。",
     }
 
 
@@ -243,8 +253,9 @@ class _DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def serve_dashboard(journal: EventJournal, host: str = "127.0.0.1", port: int = 8765) -> None:
-    settings = Settings()
+def serve_dashboard(journal: EventJournal, host: str = "127.0.0.1", port: int = 8765, *, settings: Settings | None = None) -> None:
+    settings = settings or Settings()
+    settings.validate()
     html_path = Path(__file__).resolve().parent.parent / "dashboard" / "index.html"
     if not html_path.is_file():
         raise FileNotFoundError(f"dashboard asset missing: {html_path}")

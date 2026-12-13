@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 
 BASE_URL = "https://api.dexscreener.com"
-USER_AGENT = "Cue-MemeDesk-Stage1/0.1 (paper-only observer)"
+USER_AGENT = "Cue-MemeDesk-Stage4/1.0 (paper-only observer)"
 
 
 def utc_now() -> str:
@@ -35,6 +35,16 @@ class FetchResult:
     pairs: list[dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class _JsonResult:
+    source_url: str
+    request_started_at_utc: str
+    response_received_at_utc: str
+    response_ms: float
+    http_status: int
+    payload: Any
+
+
 class DexScreenerClient:
     """Read-only adapter for DexScreener's unauthenticated public API."""
 
@@ -52,7 +62,40 @@ class DexScreenerClient:
             raise ValueError("mint must be a non-empty address without whitespace")
         return self._get(f"/token-pairs/v1/solana/{quote(mint.strip(), safe='')}")
 
+    def latest_token_profiles(self) -> FetchResult:
+        return self._get("/token-profiles/latest/v1")
+
+    def recent_token_profiles(self) -> FetchResult:
+        return self._get("/token-profiles/recent-updates/v1")
+
+    def latest_token_boosts(self) -> FetchResult:
+        return self._get("/token-boosts/latest/v1")
+
+    def top_token_boosts(self) -> FetchResult:
+        return self._get("/token-boosts/top/v1")
+
     def _get(self, path: str) -> FetchResult:
+        result = self._request_json(path)
+        parsed = result.payload
+        if isinstance(parsed, dict):
+            items = parsed.get("pairs") or []
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            items = []
+        if not isinstance(items, list):
+            items = []
+        clean_items = [item for item in items if isinstance(item, dict)]
+        return FetchResult(
+            source_url=result.source_url,
+            request_started_at_utc=result.request_started_at_utc,
+            response_received_at_utc=result.response_received_at_utc,
+            response_ms=result.response_ms,
+            http_status=result.http_status,
+            pairs=clean_items,
+        )
+
+    def _request_json(self, path: str) -> _JsonResult:
         source_url = BASE_URL + path
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
@@ -71,35 +114,14 @@ class DexScreenerClient:
                 elapsed_ms = round((time.monotonic() - started_clock) * 1000, 3)
                 try:
                     parsed = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    raise MarketDataError(
-                        "DexScreener returned invalid JSON", source_url=source_url, status_code=status
-                    ) from exc
-
-                if isinstance(parsed, dict):
-                    pairs = parsed.get("pairs") or []
-                elif isinstance(parsed, list):
-                    pairs = parsed
-                else:
-                    pairs = []
-                if not isinstance(pairs, list):
-                    pairs = []
-                clean_pairs = [pair for pair in pairs if isinstance(pair, dict)]
-                return FetchResult(
-                    source_url=source_url,
-                    request_started_at_utc=started_at,
-                    response_received_at_utc=received_at,
-                    response_ms=elapsed_ms,
-                    http_status=status,
-                    pairs=clean_pairs,
-                )
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise MarketDataError("DexScreener returned invalid JSON", source_url=source_url, status_code=status) from exc
+                return _JsonResult(source_url, started_at, received_at, elapsed_ms, status, parsed)
             except HTTPError as exc:
                 last_error = exc
                 retryable = exc.code == 429 or 500 <= exc.code <= 599
                 if not retryable or attempt >= self.max_retries:
-                    raise MarketDataError(
-                        f"DexScreener HTTP {exc.code}", source_url=source_url, status_code=exc.code
-                    ) from exc
+                    raise MarketDataError(f"DexScreener HTTP {exc.code}", source_url=source_url, status_code=exc.code) from exc
                 retry_after = exc.headers.get("Retry-After", "1")
                 try:
                     delay = min(max(float(retry_after), 0.0), 2.0)
@@ -109,9 +131,7 @@ class DexScreenerClient:
             except (URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
-                    raise MarketDataError(
-                        f"DexScreener request failed: {type(exc).__name__}", source_url=source_url
-                    ) from exc
+                    raise MarketDataError(f"DexScreener request failed: {type(exc).__name__}", source_url=source_url) from exc
                 time.sleep(min(0.25 * (attempt + 1), 1.0))
 
         raise MarketDataError(

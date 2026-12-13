@@ -1,4 +1,4 @@
-# Solana Meme Desk — Stages 1–3
+# Solana Meme Desk — Stages 1–4
 
 Local paper-only Solana market observer and review desk. Stage 1 reads public DexScreener market snapshots; stage 2 runs isolated RESEARCHER, CHALLENGER and RISK MANAGER logic; stage 3 persists plan states and exposes `STATUS`, `CANDIDATES`, `REVIEW`, `PAUSE` and `HISTORY` plus a local read-only dashboard.
 
@@ -26,6 +26,11 @@ python3 -m memedesk --journal data/events.jsonl verify
 # Local read-only dashboard; open http://127.0.0.1:8765/
 python3 -m memedesk --journal data/events.jsonl DASHBOARD --port 8765
 
+# Stage 4: bounded discovery scan and read-only signal/position summary
+python3 -m memedesk --config config.example.json --journal data/events.jsonl scan
+python3 -m memedesk --config config.example.json --journal data/events.jsonl scan --max-mints 5
+python3 -m memedesk --config config.example.json --journal data/events.jsonl signals --limit 10
+
 # Local paper lifecycle, only for a SIZED plan; approval lasts 60 seconds
 python3 -m memedesk --journal data/events.jsonl REVIEW --approve <PLAN_ID>
 python3 -m memedesk --journal data/events.jsonl REVIEW --paper-submit <PLAN_ID>
@@ -37,6 +42,18 @@ python3 -m memedesk --journal data/events.jsonl REVIEW \
 ```
 
 `monitor` polls at a minimum 15-second interval; its default is 30 seconds. DexScreener's official reference documents a 300-request/minute limit for the search and pair lookup endpoints; the default interval uses four requests/minute.
+
+## Stage 4 signal layer
+
+`scan` samples DexScreener's latest token profiles, recent profile updates and latest/top boost feeds, then resolves Solana token pairs for a bounded set of unique mints. These discovery feeds are **not** a complete chain-wide new-pair feed. Pools must be Solana, at least 900 seconds old and show at least USD 50,000 displayed liquidity by default; both screens are configurable. Each scan journals source health, discovered/selected mints, pools received/scanned/passed, candidate count, score histogram, CHALLENGER shortlist and any observed RPC issues.
+
+Candidates have five 0–20 modules (developer, liquidity, holders, volume, heat), with configurable weights that must total 100. The total uses a fixed 100-point denominator: unknown modules/components earn no points, and known subcomponents earn only their allocated points; scores are never renormalized. Evidence coverage is shown separately as a diagnostic and is not applied a second time to already-partial module points. Missing deployer history, verified LP lock/burn, verified holder distribution and independent-wallet/wash-trade evidence stay `unknown`. The top-ten token-account RPC result is only a lower-bound account proxy; because it cannot prove unique holders or exclude pool/escrow accounts, it is displayed as evidence but earns no holder points. DexScreener boosts are labeled promotional evidence, not organic demand.
+
+Only a score at or above the configured 65 threshold enters the existing raw-evidence CHALLENGER and Risk Manager checks. A CHALLENGER veto always blocks. A paper position is capped at 5 USDC per entry, 10 USDC per token, and one open position; Stage 3 reservations, pause state, daily loss, balance and fee/network reserves are also respected. Entry/exit are Jupiter quote-only estimates and never transactions. Exit marks use the quoted liquidation `outAmount` with fixed 5,000 lamports plus the logged priority-fee estimate per simulated signature, converted through a fresh SOL→USDC quote; no extra 2% haircut is applied.
+
+The exit policy is **−14% net return stop-loss** and **+20% net return take-profit**, evaluated after the estimated entry and exit fees against the entry debit. The 20% target is a paper-only gain target materially wider than the stop to reduce churn from quote noise and modeled costs; it is an explicit experiment parameter, not a performance claim. A triggered exit is journaled as a paper quote simulation, not a fill. `DASHBOARD` now reads latest scan statistics, five module scores, current paper position marks and floating P&L; it remains local/read-only and does not fetch market data itself.
+
+Use `--config config.example.json` before the subcommand to load JSON settings. Stage 4 fields are `signal_weights`, `signal_score_threshold`, `signal_stop_loss_pct`, `signal_take_profit_pct` and `signal_max_mints_per_scan`; the CLI `--max-mints` value can lower, but not exceed, that configured per-scan cap.
 
 ## Jupiter quote-only paper settlement
 

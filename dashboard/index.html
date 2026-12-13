@@ -80,6 +80,24 @@
     .role-note { color: var(--faint); font-size: 10px; margin-top: 11px; }
     .activity-card { overflow: hidden; margin-bottom: 16px; }
     .activity-card .section-head { padding: 18px 20px 13px; margin: 0; }
+    .signals-section { margin-bottom: 16px; }
+    .signals-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, .8fr); gap: 16px; margin-bottom: 16px; }
+    .signal-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .signal-metric { border: 1px solid #24323a; background: #0e151a; border-radius: 9px; padding: 10px 11px; min-width: 0; }
+    .signal-metric-label { color: var(--faint); font-size: 9px; letter-spacing: .04em; }
+    .signal-metric-value { color: var(--text); font-size: 15px; font-weight: 700; margin-top: 5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .signal-subhead { color: var(--muted); font-size: 11px; font-weight: 700; margin: 0 0 9px; }
+    .signal-positions { border: 1px solid #26343c; border-radius: 10px; min-height: 100px; padding: 10px 12px; }
+    .position-item { padding: 7px 0; border-bottom: 1px solid #202c33; font-size: 11px; }
+    .position-item:last-child { border-bottom: 0; }
+    .position-head { display: flex; justify-content: space-between; gap: 10px; font-weight: 700; }
+    .position-detail { color: var(--faint); margin-top: 5px; line-height: 1.5; overflow-wrap: anywhere; }
+    .signal-table { min-width: 980px; }
+    .signal-table th, .signal-table td { padding-left: 13px; padding-right: 13px; }
+    .signal-table td { font-variant-numeric: tabular-nums; }
+    .signal-score { font-weight: 800; white-space: nowrap; }
+    .unknown-score { color: var(--faint); font-size: 10px; }
+    .signal-gate { color: var(--amber); white-space: nowrap; }
     .table-scroll { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; min-width: 760px; }
     th { color: var(--faint); font-size: 9px; text-align: left; letter-spacing: .09em; text-transform: uppercase; font-weight: 700; padding: 10px 20px; background: #0e151a; border-top: 1px solid #202c33; border-bottom: 1px solid #202c33; }
@@ -98,7 +116,7 @@
     .health-dot.bad { background: var(--red); }
     .error-overlay { display: none; border: 1px solid #603534; background: #27191a; color: #ffb1ac; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 12px; }
     @media (max-width: 1080px) { .role-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-    @media (max-width: 800px) { .shell { padding: 22px 18px 36px; } .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .main-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 800px) { .shell { padding: 22px 18px 36px; } .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .main-grid, .signals-grid { grid-template-columns: 1fr; } }
     @media (max-width: 520px) { .shell { padding: 18px 12px 28px; } header { flex-direction: column; } .header-right { align-items: flex-start; } .kpi { padding: 15px; min-height: 108px; } .kpi-value { font-size: 24px; } .section-card, .roles-section { padding: 16px 14px; } .role-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .chart-wrap { height: 205px; } .banner { font-size: 11px; } }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
   </style>
@@ -144,6 +162,34 @@
         <div class="data-row"><span class="data-label">未决 / 预留</span><span class="data-value" id="unresolved">—</span></div>
         <div class="source-tag" id="source-class">尚无市场数据</div>
       </article>
+    </section>
+
+    <section class="card section-card signals-section" aria-label="Stage 4 信号层">
+      <div class="section-head"><div><h2>信号扫描与模拟仓位</h2><div class="section-hint">公开发现源的有界样本；未知证据不补分。CHALLENGER 否决优先，展示层只读。</div></div><span class="class-tag">Stage 4 · Paper only</span></div>
+      <div class="signals-grid">
+        <div>
+          <div class="signal-subhead">最近一轮扫描</div>
+          <div class="signal-metrics">
+            <div class="signal-metric"><div class="signal-metric-label">发现 mint / 本轮选取</div><div class="signal-metric-value" id="scan-mints">—</div></div>
+            <div class="signal-metric"><div class="signal-metric-label">收到池 / 已筛池</div><div class="signal-metric-value" id="scan-pools">—</div></div>
+            <div class="signal-metric"><div class="signal-metric-label">池龄与流动性通过</div><div class="signal-metric-value" id="scan-passed">—</div></div>
+            <div class="signal-metric"><div class="signal-metric-label">评分候选 / 分数门槛</div><div class="signal-metric-value" id="scan-scored">—</div></div>
+            <div class="signal-metric"><div class="signal-metric-label">CHALLENGER 入围</div><div class="signal-metric-value" id="scan-shortlist">—</div></div>
+            <div class="signal-metric"><div class="signal-metric-label">扫描时间 / 数据源</div><div class="signal-metric-value" id="scan-time" style="font-size:11px">—</div></div>
+          </div>
+          <div class="section-hint" id="scan-distribution" style="margin-top:9px">分数分布：—</div>
+        </div>
+        <div>
+          <div class="signal-subhead">当前模拟仓位 · <span id="position-count">0</span> / 1</div>
+          <div class="signal-positions" id="signal-positions"><div class="empty">当前无模拟仓位</div></div>
+          <div class="section-hint" id="position-policy" style="margin-top:8px">止损 / 止盈：—</div>
+        </div>
+      </div>
+      <div class="signal-subhead">最近评分候选（最新在前）</div>
+      <div class="table-scroll"><table class="signal-table">
+        <thead><tr><th>代币 / mint</th><th>总分</th><th>开发者</th><th>流动性</th><th>持币者</th><th>交易量</th><th>热度</th><th>CHALLENGER / 风控</th></tr></thead>
+        <tbody id="signal-candidates"><tr><td colspan="8" class="empty">尚无 Stage 4 扫描记录</td></tr></tbody>
+      </table></div>
     </section>
 
     <section class="card roles-section">
@@ -259,6 +305,60 @@
       }
     }
 
+    function scoreCell(module) {
+      if (!module || module.score === null || module.score === undefined) return node("span", "unknown-score", "unknown");
+      const el = node("span", "", `${Number(module.score).toFixed(1)} / 20`);
+      el.title = `${module.status || "known"} · evidence ${module.evidence_coverage_pct ?? 0}%`;
+      return el;
+    }
+
+    function renderSignals(signals) {
+      const data = signals || {}, scan = data.latest_scan || {};
+      byId("scan-mints").textContent = scan.scan_id ? `${scan.discovery_mints_found ?? "—"} / ${scan.discovery_mints_selected ?? "—"}` : "—";
+      byId("scan-pools").textContent = scan.scan_id ? `${scan.pools_received ?? 0} / ${scan.pools_scanned ?? 0}` : "—";
+      byId("scan-passed").textContent = scan.scan_id ? String(scan.pools_passed_age_liquidity ?? 0) : "—";
+      byId("scan-scored").textContent = scan.scan_id ? `${scan.candidates_scored ?? 0} / ${scan.signal_score_threshold ?? 65}` : "—";
+      byId("scan-shortlist").textContent = scan.scan_id ? String(scan.shortlist_count ?? 0) : "—";
+      byId("scan-time").textContent = scan.scan_id ? `${timeText(scan.completed_at_utc)} · ${scan.source_status ? Object.values(scan.source_status).filter(s => s.status === "ok").length : 0} 源可用` : "—";
+      const distribution = scan.score_distribution || {};
+      byId("scan-distribution").textContent = scan.scan_id
+        ? `分数分布：${Object.entries(distribution).map(([range, count]) => `${range}: ${count}`).join(" · ") || "无候选"}`
+        : "分数分布：—";
+      byId("position-count").textContent = String(data.open_position_count ?? 0);
+      byId("position-policy").textContent = `止损 ${data.stop_loss_pct ?? -14}% · 止盈 ${data.take_profit_pct ?? 20}%（按净清算报价）`;
+      const positions = byId("signal-positions"); positions.replaceChildren();
+      if (!data.open_positions || !data.open_positions.length) {
+        positions.append(node("div", "empty", "当前无模拟仓位"));
+      } else {
+        for (const position of data.open_positions) {
+          const item = node("div", "position-item");
+          const head = node("div", "position-head");
+          head.append(node("span", "", `${position.ticker_display_only || "代币"} · ${short(position.mint, 8, 6)}`));
+          const mark = position.latest_mark || {};
+          const pnl = mark.floating_pnl_usdc;
+          head.append(node("span", pnl == null ? "unknown-score" : Number(pnl) >= 0 ? "positive" : "negative", pnl == null ? "浮盈 unknown" : fmt(pnl)));
+          item.append(head);
+          const ret = mark.return_pct == null ? "unknown" : `${Number(mark.return_pct).toFixed(2)}%`;
+          item.append(node("div", "position-detail", `入场扣款 ${fmt(position.entry_debit_usdc)} · 估算回报 ${ret} · 标记 ${mark.status || "尚未估值"}`));
+          positions.append(item);
+        }
+      }
+      const body = byId("signal-candidates"); body.replaceChildren();
+      const candidates = data.recent_candidates || [];
+      if (!candidates.length) {
+        const row = node("tr", ""), cell = node("td", "empty", "尚无评分候选"); cell.colSpan = 8; row.append(cell); body.append(row); return;
+      }
+      const labels = ["developer", "liquidity", "holders", "volume", "heat"];
+      for (const candidate of candidates) {
+        const row = node("tr", "");
+        row.append(node("td", "summary-cell", `${candidate.ticker_display_only || "代币"} · ${short(candidate.mint, 8, 6)}`));
+        row.append(node("td", "signal-score", `${Number(candidate.score || 0).toFixed(1)} / 100`));
+        for (const key of labels) { const cell = node("td", ""); cell.append(scoreCell(candidate.modules?.[key])); row.append(cell); }
+        row.append(node("td", "signal-gate", `${candidate.challenger_decision || "未触发"} · ${candidate.risk_decision || "未运行"}`));
+        body.append(row);
+      }
+    }
+
     function render(data) {
       const perf = data.performance || {};
       byId("balance").textContent = fmt(perf.balance_usdc);
@@ -286,6 +386,7 @@
       byId("source-class").className = `source-tag${market.data_classification === "SYNTHETIC_FIXTURE_ONLY" ? " fixture" : ""}`;
 
       renderRoles(data.roles || []);
+      renderSignals(data.signals || {});
       renderActivity(data.activity || []);
       byId("event-count").textContent = `${desk.journal_records || 0} 条日志`;
       const integrity = data.journal_integrity || {};

@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from .config import Settings
+from .config import Settings, load_settings
 from .dashboard import serve_dashboard
 from .dexscreener import DexScreenerClient, MarketDataError, utc_now
 from .fees import estimate_priority_fee
@@ -17,6 +17,7 @@ from .journal import EventJournal, JournalError
 from .plans import PlanStore
 from .spotter import Spotter
 from .stage2 import review_signal
+from .signal_layer import SignalScanner, dashboard_signal_payload
 
 
 def _json_line(value: Any) -> None:
@@ -26,6 +27,7 @@ def _json_line(value: Any) -> None:
 def _make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meme-desk", description="Paper-only Solana meme desk; no wallet or real execution path")
     parser.add_argument("--journal", default="data/events.jsonl", help="append-only event journal path")
+    parser.add_argument("--config", default=None, help="optional JSON settings file")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_market_args(subparser: argparse.ArgumentParser) -> None:
@@ -40,6 +42,11 @@ def _make_parser() -> argparse.ArgumentParser:
     add_market_args(monitor)
     monitor.add_argument("--interval-seconds", type=int, default=30)
     monitor.add_argument("--iterations", type=int, default=0, help="0 means continue until interrupted")
+
+    scan = subparsers.add_parser("scan", help="scan bounded DexScreener discovery sources and score paper-only candidates")
+    scan.add_argument("--max-mints", type=int, default=None, help="maximum unique discovered mints to inspect (capped by config default)")
+    signals = subparsers.add_parser("signals", help="show latest Stage 4 scan, scored candidates and paper positions")
+    signals.add_argument("--limit", type=int, default=10)
 
     subparsers.add_parser("verify", help="verify the append-only journal hash chain")
     dashboard = subparsers.add_parser("DASHBOARD", aliases=["dashboard"], help="serve the local read-only paper dashboard")
@@ -96,7 +103,7 @@ def _filtered_pairs(pairs: list[dict[str, Any]], mint: str | None, limit: int) -
     return selected[:limit]
 
 
-def _observe_once(args: argparse.Namespace, journal: EventJournal) -> dict[str, Any]:
+def _observe_once(args: argparse.Namespace, journal: EventJournal, settings: Settings) -> dict[str, Any]:
     client = DexScreenerClient()
     try:
         result = client.token_pairs(args.mint) if args.mint else client.search(args.query)
@@ -116,7 +123,7 @@ def _observe_once(args: argparse.Namespace, journal: EventJournal) -> dict[str, 
         raise
 
     pairs = _filtered_pairs(result.pairs, args.mint, args.limit)
-    spotter_result = Spotter(journal, Settings()).process(
+    spotter_result = Spotter(journal, settings).process(
         pairs,
         source_url=result.source_url,
         observed_at_utc=result.response_received_at_utc,
@@ -144,31 +151,31 @@ def _observe_once(args: argparse.Namespace, journal: EventJournal) -> dict[str, 
     return summary
 
 
-def _run_observe(args: argparse.Namespace, journal: EventJournal) -> int:
-    _observe_once(args, journal)
+def _run_observe(args: argparse.Namespace, journal: EventJournal, settings: Settings) -> int:
+    _observe_once(args, journal, settings)
     return 0
 
 
-def _run_monitor(args: argparse.Namespace, journal: EventJournal) -> int:
+def _run_monitor(args: argparse.Namespace, journal: EventJournal, settings: Settings) -> int:
     if args.interval_seconds < 15:
         raise ValueError("interval-seconds must be at least 15 to keep polling conservative")
     if args.iterations < 0:
         raise ValueError("iterations cannot be negative")
     count = 0
     while args.iterations == 0 or count < args.iterations:
-        _observe_once(args, journal)
+        _observe_once(args, journal, settings)
         count += 1
         if args.iterations == 0 or count < args.iterations:
             time.sleep(args.interval_seconds)
     return 0
 
 
-def _run_status(journal: EventJournal, show_settings: bool) -> int:
-    result = PlanStore(journal).status()
+def _run_status(journal: EventJournal, settings: Settings, show_settings: bool) -> int:
+    result = PlanStore(journal, settings).status()
     result["journal_integrity"] = journal.verify()
     result["public_feed_source"] = "DexScreener; retrieval time only"
     if show_settings:
-        result["settings"] = Settings().as_dict()
+        result["settings"] = settings.as_dict()
     _json_line(result)
     return 0
 
@@ -234,23 +241,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = _make_parser()
     args = parser.parse_args(argv)
     journal = EventJournal(args.journal)
-    store = PlanStore(journal)
+    try:
+        settings = load_settings(args.config)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    store = PlanStore(journal, settings)
     try:
         if args.command == "observe":
-            return _run_observe(args, journal)
+            return _run_observe(args, journal, settings)
         if args.command == "monitor":
-            return _run_monitor(args, journal)
+            return _run_monitor(args, journal, settings)
+        if args.command == "scan":
+            result = SignalScanner(journal, settings).scan_once(max_mints=args.max_mints)
+            _json_line(result)
+            return 0
+        if args.command == "signals":
+            if args.limit <= 0:
+                raise ValueError("limit must be greater than zero")
+            _json_line(dashboard_signal_payload(journal.read_events(), settings=settings, limit=args.limit))
+            return 0
         if args.command == "verify":
             _json_line(journal.verify())
             return 0
         if args.command in {"DASHBOARD", "dashboard"}:
-            serve_dashboard(journal, port=args.port)
+            serve_dashboard(journal, settings=settings, port=args.port)
             return 0
         if args.command == "JUPITER-QUOTE":
             _json_line(fetch_quote(args.input_mint, args.output_mint, args.amount))
             return 0
         if args.command in {"STATUS", "status"}:
-            return _run_status(journal, args.show_settings)
+            return _run_status(journal, settings, args.show_settings)
         if args.command in {"CANDIDATES", "candidates"}:
             items = store.list_candidates(args.limit)
             _json_line({"status": "ok", "count": len(items), "candidates": items, "execution_enabled": False})
