@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MEME DESK · 模拟盘仪表盘</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1014;
+      --panel: #11191f;
+      --panel-raised: #151f26;
+      --line: #26343d;
+      --text: #e8eff2;
+      --muted: #93a4ad;
+      --faint: #657780;
+      --green: #57d6a0;
+      --green-soft: #142d25;
+      --amber: #f3bd65;
+      --amber-soft: #342a19;
+      --red: #fa7c77;
+      --red-soft: #351f20;
+      --blue: #86baf7;
+      --radius: 16px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", sans-serif;
+      font-synthesis: none;
+      text-rendering: optimizeLegibility;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: radial-gradient(1200px 700px at 70% -10%, #17272b 0%, var(--bg) 62%); color: var(--text); min-height: 100vh; }
+    .shell { max-width: 1440px; margin: 0 auto; padding: 28px 32px 48px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; margin-bottom: 26px; }
+    .eyebrow { color: var(--green); font-size: 11px; font-weight: 750; letter-spacing: .17em; text-transform: uppercase; margin-bottom: 10px; }
+    h1 { margin: 0; font-size: clamp(25px, 3vw, 38px); letter-spacing: -.04em; line-height: 1.08; }
+    .subtitle { margin-top: 9px; color: var(--muted); font-size: 13px; line-height: 1.6; max-width: 760px; }
+    .header-right { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; min-width: 200px; }
+    .lock-badge { display: inline-flex; align-items: center; gap: 8px; border: 1px solid #315442; background: #12231c; color: #9ae5c0; border-radius: 999px; padding: 8px 12px; font-size: 11px; font-weight: 760; letter-spacing: .08em; white-space: nowrap; }
+    .lock-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 4px #57d6a01c; }
+    .refresh-row { color: var(--muted); font-size: 11px; display: flex; align-items: center; gap: 8px; }
+    button { border: 1px solid var(--line); color: var(--text); background: var(--panel-raised); border-radius: 9px; padding: 7px 10px; font: inherit; font-size: 11px; cursor: pointer; }
+    button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+    @media (hover: hover) { button:hover { border-color: #526a77; background: #1b2931; } }
+    .banner { display: flex; align-items: flex-start; gap: 11px; padding: 13px 15px; border: 1px solid #594521; background: linear-gradient(90deg, #211d15, #171813); color: #e6c687; border-radius: 12px; margin-bottom: 18px; font-size: 12px; line-height: 1.55; }
+    .banner strong { color: #f5d49a; }
+    .banner .symbol { color: var(--amber); font-weight: 800; }
+    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+    .card { background: linear-gradient(145deg, #141d23, #10171c); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 12px 35px #00000014; }
+    .kpi { padding: 18px 19px 17px; min-height: 122px; }
+    .kpi-label { color: var(--muted); font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; }
+    .kpi-value { font-size: clamp(24px, 2.4vw, 33px); font-variant-numeric: tabular-nums; letter-spacing: -.045em; margin-top: 12px; font-weight: 720; }
+    .kpi-foot { color: var(--faint); font-size: 11px; margin-top: 5px; }
+    .positive { color: var(--green); }
+    .negative { color: var(--red); }
+    .neutral { color: var(--text); }
+    .main-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(290px, .9fr); gap: 16px; margin-bottom: 16px; }
+    .section-card { padding: 18px 20px; }
+    .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    h2 { margin: 0; font-size: 15px; letter-spacing: -.015em; }
+    .section-hint { color: var(--faint); font-size: 11px; margin-top: 5px; line-height: 1.5; }
+    .chart-wrap { height: 245px; width: 100%; position: relative; }
+    canvas { display: block; width: 100%; height: 100%; }
+    .chart-foot { border-top: 1px solid #223039; padding-top: 10px; display: flex; justify-content: space-between; gap: 10px; color: var(--faint); font-size: 10px; }
+    .data-row { display: flex; justify-content: space-between; gap: 16px; padding: 11px 0; border-bottom: 1px solid #202c33; font-size: 12px; }
+    .data-row:last-of-type { border-bottom: 0; }
+    .data-label { color: var(--muted); }
+    .data-value { color: var(--text); text-align: right; word-break: break-word; max-width: 65%; font-variant-numeric: tabular-nums; }
+    .data-value.small { font-size: 10px; color: #b7c4ca; }
+    .source-tag { display: inline-flex; margin-top: 12px; border: 1px solid #2d4d43; color: #a8dfc3; background: #14251e; border-radius: 7px; padding: 5px 7px; font-size: 10px; }
+    .roles-section { padding: 18px 20px; margin-bottom: 16px; }
+    .role-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    .role-card { min-width: 0; border: 1px solid #26343c; border-radius: 12px; background: #11191f; padding: 13px 12px 12px; }
+    .role-top { display: flex; justify-content: space-between; align-items: center; gap: 7px; }
+    .role-name { color: var(--muted); font-size: 9px; font-weight: 760; letter-spacing: .07em; text-transform: uppercase; overflow-wrap: anywhere; }
+    .role-label { font-size: 13px; font-weight: 650; margin-top: 8px; }
+    .role-status { color: var(--green); background: var(--green-soft); border-radius: 6px; padding: 4px 6px; font-size: 9px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    .role-status.warn { color: var(--amber); background: var(--amber-soft); }
+    .role-status.bad { color: var(--red); background: var(--red-soft); }
+    .role-detail { color: var(--faint); font-size: 10px; line-height: 1.5; margin-top: 8px; min-height: 30px; }
+    .role-note { color: var(--faint); font-size: 10px; margin-top: 11px; }
+    .activity-card { overflow: hidden; margin-bottom: 16px; }
+    .activity-card .section-head { padding: 18px 20px 13px; margin: 0; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 760px; }
+    th { color: var(--faint); font-size: 9px; text-align: left; letter-spacing: .09em; text-transform: uppercase; font-weight: 700; padding: 10px 20px; background: #0e151a; border-top: 1px solid #202c33; border-bottom: 1px solid #202c33; }
+    td { padding: 11px 20px; font-size: 11px; border-bottom: 1px solid #1d282f; vertical-align: top; }
+    tr:last-child td { border-bottom: 0; }
+    .time-cell { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .role-cell { color: var(--blue); white-space: nowrap; font-weight: 650; }
+    .event-cell { color: #b9c7cd; white-space: nowrap; }
+    .summary-cell { color: var(--text); line-height: 1.45; min-width: 250px; }
+    .class-tag { display: inline-block; border: 1px solid #39464d; color: var(--muted); border-radius: 5px; padding: 3px 5px; font-size: 9px; white-space: nowrap; }
+    .class-tag.fixture { border-color: #614d29; color: #ecc47b; background: #2c2417; }
+    .empty { text-align: center; color: var(--faint); padding: 26px 16px; font-size: 12px; }
+    .footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; color: var(--faint); font-size: 10px; padding: 5px 2px; }
+    .health { display: inline-flex; align-items: center; gap: 7px; }
+    .health-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .health-dot.bad { background: var(--red); }
+    .error-overlay { display: none; border: 1px solid #603534; background: #27191a; color: #ffb1ac; padding: 12px 14px; border-radius: 10px; margin-bottom: 16px; font-size: 12px; }
+    @media (max-width: 1080px) { .role-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 800px) { .shell { padding: 22px 18px 36px; } .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .main-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 520px) { .shell { padding: 18px 12px 28px; } header { flex-direction: column; } .header-right { align-items: flex-start; } .kpi { padding: 15px; min-height: 108px; } .kpi-value { font-size: 24px; } .section-card, .roles-section { padding: 16px 14px; } .role-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .chart-wrap { height: 205px; } .banner { font-size: 11px; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div>
+        <div class="eyebrow">Solana · Local Paper Desk</div>
+        <h1>模拟盘仪表盘</h1>
+        <div class="subtitle">余额、风控与角色活动由本地追加日志计算。六个角色是隔离的本地处理器，状态随日志更新，并非六个常驻后台进程。</div>
+      </div>
+      <div class="header-right">
+        <div class="lock-badge"><span class="lock-dot"></span> PAPER ONLY · 执行已锁定</div>
+        <div class="refresh-row"><span id="last-refresh">正在读取日志…</span><button id="refresh-button" type="button">立即刷新</button></div>
+      </div>
+    </header>
+
+    <div class="banner"><span class="symbol">!</span><div><strong>纸面模拟，不是真实成交。</strong>看板只统计日志中完整的模拟结算结果；没有结算记录时显示起始余额、$0.00 盈亏和 N/A 胜率。市场总流动性不是可执行深度，合成夹具会单独标记且不计入绩效。</div></div>
+    <div id="error" class="error-overlay" role="alert"></div>
+
+    <section class="kpis" aria-label="模拟盘绩效指标">
+      <article class="card kpi"><div class="kpi-label">纸面账户余额</div><div class="kpi-value" id="balance">—</div><div class="kpi-foot" id="balance-foot">起始纸面余额 —</div></article>
+      <article class="card kpi"><div class="kpi-label">总盈亏 · 已扣费用</div><div class="kpi-value" id="pnl">—</div><div class="kpi-foot" id="pnl-foot">费用 —</div></article>
+      <article class="card kpi"><div class="kpi-label">胜率</div><div class="kpi-value" id="win-rate">—</div><div class="kpi-foot" id="win-foot">已结算模拟单 —</div></article>
+      <article class="card kpi"><div class="kpi-label">已结算模拟单</div><div class="kpi-value" id="trade-count">—</div><div class="kpi-foot" id="trade-foot">赢 — · 亏 — · 平 —</div></article>
+    </section>
+
+    <section class="main-grid">
+      <article class="card section-card">
+        <div class="section-head"><div><h2>余额曲线</h2><div class="section-hint">只按已记入日志的模拟结算逐笔累计；缺失数据不插值、不估算。</div></div><span class="class-tag">USDC · Paper Ledger</span></div>
+        <div class="chart-wrap"><canvas id="balance-chart" role="img" aria-label="模拟账户余额曲线"></canvas></div>
+        <div class="chart-foot"><span id="chart-range">等待纸面结算记录</span><span id="chart-points">0 个已结算数据点</span></div>
+      </article>
+      <article class="card section-card">
+        <div class="section-head"><div><h2>行情与风险状态</h2><div class="section-hint">行情刷新由 observe/monitor 写入；本页每 5 秒只读重载日志。</div></div></div>
+        <div class="data-row"><span class="data-label">行情来源</span><span class="data-value" id="market-source">—</span></div>
+        <div class="data-row"><span class="data-label">最新代币 / mint</span><span class="data-value small" id="market-mint">—</span></div>
+        <div class="data-row"><span class="data-label">池地址</span><span class="data-value small" id="market-pool">—</span></div>
+        <div class="data-row"><span class="data-label">显示池总流动性</span><span class="data-value" id="market-liquidity">—</span></div>
+        <div class="data-row"><span class="data-label">数据时间性质</span><span class="data-value small" id="market-time-kind">—</span></div>
+        <div class="data-row"><span class="data-label">计划暂停</span><span class="data-value" id="pause-state">—</span></div>
+        <div class="data-row"><span class="data-label">未决 / 预留</span><span class="data-value" id="unresolved">—</span></div>
+        <div class="source-tag" id="source-class">尚无市场数据</div>
+      </article>
+    </section>
+
+    <section class="card roles-section">
+      <div class="section-head"><div><h2>六角色状态</h2><div class="section-hint">状态来源：各角色最近写入事件；“等待”表示本轮没有相关任务。</div></div><div class="health"><span class="health-dot" id="journal-dot"></span><span id="journal-health">日志校验中</span></div></div>
+      <div class="role-grid" id="roles"></div>
+      <div class="role-note">ORDER OPERATOR 仅生成本地纸面预览；执行适配器、钱包与签名器均不存在。</div>
+    </section>
+
+    <section class="card activity-card">
+      <div class="section-head"><div><h2>活动日志</h2><div class="section-hint">最新事件在前 · 合成数据有单独标签 · 事件按哈希链校验</div></div><span class="class-tag" id="event-count">0 条</span></div>
+      <div class="table-scroll"><table>
+        <thead><tr><th>时间 (UTC)</th><th>角色</th><th>事件</th><th>摘要</th><th>数据性质</th></tr></thead>
+        <tbody id="activity"><tr><td colspan="5" class="empty">正在加载活动日志…</td></tr></tbody>
+      </table></div>
+    </section>
+    <footer class="footer"><span id="data-notice">数据口径读取中</span><span>只读本机网页 · 自动刷新 5 秒 · 不向市场发送请求</span></footer>
+  </main>
+  <script>
+    const fmt = (value, digits = 2) => {
+      const n = Number(value || 0);
+      return (n < 0 ? "−$" : "$" ) + Math.abs(n).toLocaleString("en-US", {minimumFractionDigits: digits, maximumFractionDigits: digits}) + " USDC";
+    };
+    const byId = id => document.getElementById(id);
+    const short = (value, a = 8, b = 6) => {
+      if (!value) return "—";
+      const s = String(value);
+      return s.length > a + b + 3 ? `${s.slice(0, a)}…${s.slice(-b)}` : s;
+    };
+    const timeText = value => {
+      if (!value) return "—";
+      const d = new Date(value);
+      return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleString("zh-CN", {hour12: false});
+    };
+    const node = (tag, cls, text) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined && text !== null) el.textContent = String(text);
+      return el;
+    };
+
+    function drawCurve(points) {
+      const canvas = byId("balance-chart");
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.round(rect.width * ratio);
+      canvas.height = Math.round(rect.height * ratio);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      const w = rect.width, h = rect.height;
+      const left = 54, right = 10, top = 12, bottom = 25;
+      const chartW = w - left - right, chartH = h - top - bottom;
+      ctx.clearRect(0, 0, w, h);
+      const values = (points && points.length ? points : [{balance_usdc: 0}]).map(p => Number(p.balance_usdc || 0));
+      let min = Math.min(...values), max = Math.max(...values);
+      if (Math.abs(max - min) < 0.000001) { const pad = Math.max(Math.abs(max) * .08, .25); min -= pad; max += pad; }
+      else { const pad = (max - min) * .18; min -= pad; max += pad; }
+      ctx.font = "10px system-ui, sans-serif";
+      ctx.textAlign = "right";
+      for (let i = 0; i <= 4; i++) {
+        const y = top + chartH * i / 4;
+        const val = max - (max - min) * i / 4;
+        ctx.strokeStyle = "#26343d"; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(w - right, y); ctx.stroke();
+        ctx.fillStyle = "#71838c"; ctx.fillText(`$${val.toFixed(2)}`, left - 9, y + 3);
+      }
+      const coords = values.map((v, i) => ({
+        x: left + (values.length === 1 ? chartW / 2 : chartW * i / (values.length - 1)),
+        y: top + chartH * (max - v) / (max - min),
+      }));
+      if (coords.length > 1) {
+        const fill = ctx.createLinearGradient(0, top, 0, top + chartH);
+        fill.addColorStop(0, "#57d6a038"); fill.addColorStop(1, "#57d6a000");
+        ctx.beginPath(); ctx.moveTo(coords[0].x, top + chartH);
+        coords.forEach(p => ctx.lineTo(p.x, p.y));
+        ctx.lineTo(coords[coords.length - 1].x, top + chartH); ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+      }
+      ctx.beginPath(); coords.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+      ctx.strokeStyle = "#57d6a0"; ctx.lineWidth = 2.5; ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.stroke();
+      coords.forEach(p => { ctx.beginPath(); ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2); ctx.fillStyle = "#9de9c2"; ctx.fill(); });
+    }
+
+    function renderRoles(roles) {
+      const root = byId("roles"); root.replaceChildren();
+      for (const role of (roles || [])) {
+        const card = node("article", "role-card");
+        const top = node("div", "role-top");
+        top.append(node("div", "role-name", role.role));
+        const stateText = role.status || "等待";
+        let cls = "role-status";
+        if (/VETO|BLOCK|过期|较旧|异常|暂停/i.test(stateText)) cls += " bad";
+        else if (/等待|锁定|UNDER_REVIEW|UNRESOLVED/i.test(stateText)) cls += " warn";
+        top.append(node("span", cls, stateText));
+        card.append(top, node("div", "role-label", role.label_zh || role.role), node("div", "role-detail", role.detail || "—"));
+        root.append(card);
+      }
+    }
+
+    function renderActivity(items) {
+      const body = byId("activity"); body.replaceChildren();
+      if (!items || !items.length) {
+        const row = node("tr", ""); const cell = node("td", "empty", "暂无日志事件"); cell.colSpan = 5; row.append(cell); body.append(row); return;
+      }
+      for (const item of items) {
+        const row = node("tr", "");
+        row.append(node("td", "time-cell", timeText(item.timestamp_utc)));
+        row.append(node("td", "role-cell", item.role || "—"));
+        row.append(node("td", "event-cell", item.event_type || "—"));
+        row.append(node("td", "summary-cell", item.summary || "—"));
+        const tag = node("span", `class-tag${item.data_classification === "SYNTHETIC_FIXTURE_ONLY" ? " fixture" : ""}`,
+          item.data_classification === "SYNTHETIC_FIXTURE_ONLY" ? "合成夹具" : "日志事件");
+        const td = node("td", ""); td.append(tag); row.append(td); body.append(row);
+      }
+    }
+
+    function render(data) {
+      const perf = data.performance || {};
+      byId("balance").textContent = fmt(perf.balance_usdc);
+      byId("balance-foot").textContent = `起始纸面余额 ${fmt(perf.starting_balance_usdc)}`;
+      const pnl = byId("pnl"); pnl.textContent = fmt(perf.total_pnl_usdc); pnl.className = `kpi-value ${Number(perf.total_pnl_usdc || 0) > 0 ? "positive" : Number(perf.total_pnl_usdc || 0) < 0 ? "negative" : "neutral"}`;
+      byId("pnl-foot").textContent = `已实现 ${fmt(perf.realized_pnl_before_fees_usdc)} · 费用 ${fmt(perf.fees_usdc)}`;
+      byId("win-rate").textContent = perf.win_rate_pct === null || perf.win_rate_pct === undefined ? "N/A" : `${Number(perf.win_rate_pct).toFixed(2)}%`;
+      byId("win-foot").textContent = perf.closed_paper_trades ? `${perf.wins} 赢 / ${perf.losses} 亏 / ${perf.breakeven} 平` : "没有已结算模拟单";
+      byId("trade-count").textContent = String(perf.closed_paper_trades || 0);
+      byId("trade-foot").textContent = `赢 ${perf.wins || 0} · 亏 ${perf.losses || 0} · 平 ${perf.breakeven || 0}`;
+      drawCurve(perf.balance_curve || []);
+      byId("chart-points").textContent = `${perf.closed_paper_trades || 0} 笔已结算 · ${((perf.balance_curve || []).length)} 个余额点`;
+      byId("chart-range").textContent = perf.closed_paper_trades ? `${timeText(perf.balance_curve?.[1]?.timestamp_utc)} 起` : "暂无结算，仅显示起始余额";
+
+      const market = data.market || {}, desk = data.desk || {};
+      byId("market-source").textContent = market.source || "—";
+      byId("market-mint").textContent = market.mint ? `${market.ticker_display_only || "代币"} · ${short(market.mint, 8, 6)}` : "—";
+      byId("market-pool").textContent = short(market.pool_address, 9, 7);
+      byId("market-liquidity").textContent = market.reported_pool_liquidity_usd == null ? "—" : fmt(market.reported_pool_liquidity_usd);
+      byId("market-time-kind").textContent = market.timestamp_kind || "—";
+      byId("pause-state").textContent = desk.paused ? `暂停 · ${desk.pause_reason || ""}` : "运行中";
+      byId("unresolved").textContent = `${desk.unresolved_count || 0} 笔 · 预留 ${fmt(desk.open_reservation_usdc)}`;
+      const label = market.data_classification === "SYNTHETIC_FIXTURE_ONLY" ? "合成夹具（不计绩效）" : market.data_classification === "PUBLIC_MARKET_OBSERVATION" ? "公共行情观测 · 非路由报价" : "尚无市场数据";
+      byId("source-class").textContent = label;
+      byId("source-class").className = `source-tag${market.data_classification === "SYNTHETIC_FIXTURE_ONLY" ? " fixture" : ""}`;
+
+      renderRoles(data.roles || []);
+      renderActivity(data.activity || []);
+      byId("event-count").textContent = `${desk.journal_records || 0} 条日志`;
+      const integrity = data.journal_integrity || {};
+      byId("journal-health").textContent = integrity.ok ? `日志哈希链正常 · ${integrity.record_count} 条` : "日志校验失败";
+      byId("journal-dot").className = `health-dot${integrity.ok ? "" : " bad"}`;
+      byId("data-notice").textContent = data.data_notice || "";
+      byId("last-refresh").textContent = `更新于 ${timeText(data.refreshed_at_utc)} · 每 5 秒自动刷新`;
+      byId("error").style.display = "none";
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch(`/api/dashboard?ts=${Date.now()}`, {cache: "no-store", headers: {"Accept": "application/json"}});
+        const data = await response.json();
+        if (!response.ok || data.status !== "ok") throw new Error(data.error || `HTTP ${response.status}`);
+        render(data);
+      } catch (err) {
+        const box = byId("error"); box.textContent = `无法读取本地日志：${err.message}`; box.style.display = "block";
+        byId("last-refresh").textContent = "连接中断 · 正在等待重试";
+      }
+    }
+    byId("refresh-button").addEventListener("click", refresh);
+    window.addEventListener("resize", () => refresh());
+    refresh();
+    window.setInterval(refresh, 5000);
+  </script>
+</body>
+</html>
