@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -9,6 +10,7 @@ import math
 import os
 from pathlib import Path
 from statistics import median
+import time
 from typing import Any, Callable, Iterator
 
 from .challenger import challenge_raw_evidence
@@ -19,6 +21,7 @@ from .jupiter import JupiterQuoteError, fetch_quote
 from .journal import EventJournal, JournalError, canonical_json
 from .onchain import SolanaReadOnlyClient
 from .plans import PlanStore
+from .pumpfun import PumpFunClient
 from .risk_manager import calculate_risk
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -30,6 +33,7 @@ _DISCOVERY_SOURCES = (
     ("latest_boosts", "latest_token_boosts"),
     ("top_boosts", "top_token_boosts"),
 )
+_MAX_ONCHAIN_CANDIDATES_PER_SCAN = 6
 
 
 def _finite_number(value: Any) -> float | None:
@@ -171,6 +175,8 @@ def score_candidate(
             "depth_points_out_of_14": depth_points,
             "lp_lock_or_burn_status": lp_state,
             "lp_status_points_out_of_6": lp_points,
+            "lp_status_unknown_reason": (onchain.get("lp_evidence") or {}).get("reason") if isinstance(onchain.get("lp_evidence"), dict) else None,
+            "lp_evidence": onchain.get("lp_evidence"),
             "depth_is_not_executable_route_depth": True,
         },
         unknown_reason="No verified pool-depth or LP status evidence.",
@@ -178,7 +184,9 @@ def score_candidate(
 
     holder_distribution = onchain.get("holder_distribution")
     concentration = _finite_number(holder_distribution.get("top10_concentration_pct")) if isinstance(holder_distribution, dict) else None
-    growth_pct = _finite_number(holder_distribution.get("holder_count_growth_pct")) if isinstance(holder_distribution, dict) else None
+    growth_pct = _finite_number(
+        holder_distribution.get("holder_count_growth_pct", holder_distribution.get("token_account_count_growth_pct"))
+    ) if isinstance(holder_distribution, dict) else None
     distribution_verified = (
         isinstance(holder_distribution, dict)
         and holder_distribution.get("pool_and_escrow_exclusions_verified") is True
@@ -198,6 +206,29 @@ def score_candidate(
             "pool_and_escrow_exclusions_verified": True,
         }
         holder_unknown = None
+    elif concentration is not None and 0 <= concentration <= 100:
+        # Partial, lower-bound proxy: never award the full verified-holder allocation.
+        holder_points = 8.0 if concentration <= 10 else 6.0 if concentration <= 20 else 3.0 if concentration <= 35 else 0.0
+        growth_points = min(4.0, max(0.0, growth_pct / 20.0)) if growth_pct is not None else None
+        holder_score = holder_points + (growth_points or 0.0)
+        holder_coverage = 0.4 + (0.2 if growth_points is not None else 0.0) + (
+            0.15 if holder_distribution.get("pool_and_program_exclusions_verified") is True else 0.0
+        )
+        holder_evidence = {
+            "verified_top10_holder_concentration_pct": None,
+            "top10_observed_account_owner_concentration_lower_bound_pct": concentration,
+            "top10_concentration_points_out_of_8": holder_points,
+            "token_account_count_growth_pct": growth_pct,
+            "growth_points_out_of_4": growth_points,
+            "pool_and_program_exclusions_verified": holder_distribution.get("pool_and_program_exclusions_verified") is True,
+            "observed_top_account_owner_mapping_complete": holder_distribution.get("observed_top_account_owner_mapping_complete") is True,
+            "owner_account_classification_complete": holder_distribution.get("owner_account_classification_complete") is True,
+            "owner_account_checks_unresolved": holder_distribution.get("owner_account_checks_unresolved"),
+            "escrow_exclusions_verified": False,
+            "wallet_aggregation": "partial owner aggregation from top-20 accounts; not unique-person count and not a complete escrow registry",
+            "lower_bound_limitation": holder_distribution.get("lower_bound_limitation"),
+        }
+        holder_unknown = None
     else:
         holder_score = None
         holder_coverage = 0.0
@@ -207,8 +238,10 @@ def score_candidate(
             "holder_count_growth_pct": growth_pct,
             "wallet_aggregation": "unknown; token accounts are not proven unique holders",
             "pool_and_escrow_exclusions_verified": False,
+            "unknown_reason_category": onchain.get("holder_unknown_reason_category"),
+            "unknown_reason": onchain.get("holder_unknown_reason"),
         }
-        holder_unknown = "Verified holder concentration with pool/escrow exclusions is absent; account-level lower bounds do not earn points."
+        holder_unknown = onchain.get("holder_unknown_reason") or "evidence insufficient: verified holder concentration with pool/escrow exclusions is absent"
     holders_module = _module(holder_score, holder_coverage, holder_evidence, unknown_reason=holder_unknown)
 
     txns = pair.get("txns") if isinstance(pair.get("txns"), dict) else {}
@@ -217,7 +250,15 @@ def score_candidate(
     buys = _nested_number(txns, window, "buys")
     sells = _nested_number(txns, window, "sells")
     volume_usd = _finite_number(volume_obj.get(window))
+    volume_facts = onchain.get("volume_facts") if isinstance(onchain.get("volume_facts"), dict) else {}
+    sampled_swaps = _finite_number(volume_facts.get("sampled_swap_transactions")) or 0.0
+    sampled_buyers = _finite_number(volume_facts.get("distinct_observed_buyer_addresses"))
+    sampled_sellers = _finite_number(volume_facts.get("distinct_observed_seller_addresses"))
+    wash_ratio = _finite_number(volume_facts.get("wash_suspicion_ratio"))
     transaction_score: float | None = None
+    activity_points: float | None = None
+    balance_points: float | None = None
+    volume_points: float | None = None
     if buys is not None and sells is not None and buys >= 0 and sells >= 0:
         total_swaps = buys + sells
         activity_points = min(8.0, total_swaps / 30.0 * 8.0)
@@ -227,7 +268,23 @@ def score_candidate(
         if volume_usd is not None and volume_usd > 0:
             volume_points = 8.0 if volume_usd >= 100_000 else 6.0 if volume_usd >= 50_000 else 4.0 if volume_usd >= 10_000 else 2.0 if volume_usd >= 1_000 else 1.0
         transaction_score = min(15.0, activity_points + balance_points + volume_points)
-    transaction_coverage = 0.75 if transaction_score is not None else 0.0
+    buyer_points = None
+    wash_penalty = None
+    if sampled_swaps > 0 and sampled_buyers is not None and sampled_sellers is not None:
+        buyer_points = 0.0 if sampled_buyers < 2 else 2.0 if sampled_buyers < 5 else 4.0
+        wash_penalty = min(4.0, max(0.0, (wash_ratio or 0.0) * 4.0))
+        if transaction_score is None:
+            activity_points = min(8.0, sampled_swaps / 30.0 * 8.0)
+            actor_count = sampled_buyers + sampled_sellers
+            buy_share = sampled_buyers / actor_count if actor_count > 0 else 0.0
+            balance_points = max(0.0, 7.0 * (1.0 - abs(buy_share - 0.5) / 0.5)) if actor_count > 0 else 0.0
+            volume_points = 0.0
+            if volume_usd is not None and volume_usd > 0:
+                volume_points = 8.0 if volume_usd >= 100_000 else 6.0 if volume_usd >= 50_000 else 4.0 if volume_usd >= 10_000 else 2.0 if volume_usd >= 1_000 else 1.0
+            transaction_score = min(20.0, activity_points + balance_points + volume_points + buyer_points - wash_penalty)
+        else:
+            transaction_score = min(20.0, max(0.0, transaction_score + buyer_points - wash_penalty))
+    transaction_coverage = (0.75 if transaction_score is not None else 0.0) + (0.25 if sampled_swaps > 0 else 0.0)
     volume_module = _module(
         transaction_score,
         transaction_coverage,
@@ -239,8 +296,18 @@ def score_candidate(
             "observable_activity_points_out_of_8": round(activity_points, 2) if transaction_score is not None else None,
             "buy_sell_balance_points_out_of_7": round(balance_points, 2) if transaction_score is not None else None,
             "volume_points_out_of_8": volume_points if transaction_score is not None else None,
-            "independent_buyer_count": None,
-            "wallet_to_wallet_wash_estimate": "unknown; aggregate swap counts do not identify distinct wallets",
+            "distinct_observed_buyer_addresses_in_sample": sampled_buyers,
+            "distinct_observed_seller_addresses_in_sample": sampled_sellers,
+            "sampled_swap_transactions": int(sampled_swaps),
+            "buyer_address_points_out_of_4": buyer_points,
+            "round_trip_wallet_address_count": volume_facts.get("round_trip_wallet_address_count"),
+            "wallet_to_wallet_wash_penalty_points": wash_penalty,
+            "wash_suspicion_ratio": wash_ratio,
+            "wallet_to_wallet_wash_estimate": volume_facts.get("wash_estimate") or "unknown; aggregate swap counts do not identify distinct addresses",
+            "buyer_count_is_distinct_addresses_not_people": True,
+            "pool_swap_sample_limit": volume_facts.get("transaction_sample_limit", 0),
+            "sample_source": volume_facts.get("sample_source"),
+            "sample_unknown_reason": volume_facts.get("unknown_reason"),
         },
         unknown_reason="DexScreener transaction counts/volume are absent.",
     )
@@ -248,17 +315,118 @@ def score_candidate(
     heat_score, heat_coverage, heat_evidence = _score_heat(pair, discovery)
     heat_module = _module(heat_score, heat_coverage, heat_evidence, unknown_reason="No DexScreener profile/social/boost field was available.")
 
-    developer_module = _module(
-        None,
-        0.0,
-        {
-            "deployer_identity": None,
-            "prior_dump_or_rug_history": None,
-            "evidence_source": "unknown; no reliable deployer-history feed was available",
+    developer_history = onchain.get("developer_history") if isinstance(onchain.get("developer_history"), dict) else {}
+    deployer = developer_history.get("candidate_developer_identity") or developer_history.get("deployer_identity")
+    pool_creator = developer_history.get("pool_creator_identity")
+    creator_sample_count = _finite_number(developer_history.get("creator_recent_transaction_sample_count")) or 0.0
+    rapid_dump = developer_history.get("rapid_dump_suspected")
+    pool_removal = developer_history.get("pool_removal_suspected")
+    identity_confidence = developer_history.get("developer_identity_confidence") or ("candidate" if isinstance(deployer, str) or isinstance(pool_creator, str) else "unknown")
+    sample_complete = developer_history.get("creator_history_sample_complete") is True
+    cross_token_complete = developer_history.get("cross_token_rug_history_complete") is True
+    prior_rugs = _finite_number(developer_history.get("prior_token_rug_count"))
+    current_holding_pct = _finite_number(developer_history.get("creator_current_supply_holding_pct"))
+    old_pool_emptied = developer_history.get("old_pool_emptied")
+    adverse_flags = {
+        "rapid_dump": rapid_dump is True,
+        "pool_removal": pool_removal is True,
+        "prior_token_rug": prior_rugs is not None and prior_rugs > 0,
+        "creator_holds_large_supply": developer_history.get("creator_still_holds_large_supply") is True or (current_holding_pct is not None and current_holding_pct >= 50.0),
+        "old_pool_emptied": old_pool_emptied is True,
+    }
+    if not isinstance(deployer, str) and not isinstance(pool_creator, str):
+        developer_score = None
+        developer_coverage = 0.0
+        developer_evidence = {
+            "candidate_developer_identity": None,
+            "developer_identity_confidence": "unknown",
+            "confirmed_developer_identity": None,
+            "identity_candidate_source": developer_history.get("candidate_identity_source"),
+            "creator_identity_source_kind": developer_history.get("creator_identity_source_kind"),
+            "creator_candidate_source_url": developer_history.get("creator_candidate_source_url"),
+            "creator_identity_chain_confirmed": developer_history.get("creator_identity_chain_confirmed"),
+            "creator_candidate_lookup_status": developer_history.get("creator_candidate_lookup_status"),
+            "creator_candidate_lookup_reason": developer_history.get("creator_candidate_lookup_reason"),
+            "creator_candidate_lookup_reason_category": developer_history.get("creator_candidate_lookup_reason_category"),
+            "chain_identity_resolution_reason": developer_history.get("chain_identity_resolution_reason"),
+            "metadata_creator_candidates": developer_history.get("metadata_creator_candidates", []),
+            "mint_signature_page_at_limit": developer_history.get("mint_signature_page_at_limit", False),
+            "creator_token_mint_creations_observed": developer_history.get("creator_token_mint_creations_observed"),
+            "rapid_dump_suspected": None,
+            "pool_removal_suspected": None,
+            "cross_token_rug_history_complete": False,
+            "history_unknown_reason": developer_history.get("identity_resolution_reason") or developer_history.get("history_unknown_reason") or "evidence insufficient: no creator candidate was present in the bounded public-chain sample",
+            "unknown_reason_category": developer_history.get("identity_resolution_category") or "evidence_insufficient",
+            "score_rule": "identity unknown earns zero; no history absence is inferred",
+        }
+        developer_unknown = developer_history.get("identity_resolution_reason") or "evidence insufficient: no creator/developer identity candidate could be parsed from chain evidence"
+    else:
+        if any(adverse_flags.values()):
+            developer_score = 0.0
+            developer_coverage = 0.5
+            score_basis = "observed adverse signal; zero points"
+        elif (
+            identity_confidence == "confirmed"
+            and cross_token_complete
+            and prior_rugs == 0
+            and current_holding_pct is not None
+            and current_holding_pct < 50.0
+            and old_pool_emptied is False
+        ):
+            developer_score = 16.0
+            developer_coverage = 1.0
+            score_basis = "confirmed identity plus complete cross-token history, no prior rug, no large current supply holding, and no emptied prior pool"
+        elif sample_complete:
+            developer_score = 4.0
+            developer_coverage = 0.25
+            score_basis = "candidate identity with complete bounded signer-history sample; cross-token pool history remains unverified"
+        else:
+            developer_score = 2.0
+            developer_coverage = 0.1
+            score_basis = "candidate identity only; incomplete history receives a small score"
+        developer_evidence = {
+            "candidate_developer_identity": deployer or pool_creator,
+            "developer_identity_confidence": identity_confidence,
+            "confirmed_developer_identity": developer_history.get("confirmed_developer_identity"),
+            "identity_candidate_source": developer_history.get("candidate_identity_source"),
+            "creator_identity_source_kind": developer_history.get("creator_identity_source_kind"),
+            "creator_candidate_source_url": developer_history.get("creator_candidate_source_url"),
+            "creator_identity_chain_confirmed": developer_history.get("creator_identity_chain_confirmed"),
+            "creator_candidate_lookup_status": developer_history.get("creator_candidate_lookup_status"),
+            "creator_candidate_lookup_reason": developer_history.get("creator_candidate_lookup_reason"),
+            "creator_candidate_lookup_reason_category": developer_history.get("creator_candidate_lookup_reason_category"),
+            "chain_identity_resolution_reason": developer_history.get("chain_identity_resolution_reason"),
+            "metadata_creator_candidates": developer_history.get("metadata_creator_candidates", []),
+            "deployer_identity": deployer,
+            "pool_creator_identity": pool_creator,
+            "mint_signature_page_at_limit": developer_history.get("mint_signature_page_at_limit", False),
+            "creator_signature_pages_inspected": developer_history.get("creator_signature_pages_inspected", 0),
+            "creator_initializer_transactions_inspected": developer_history.get("creator_initializer_transactions_inspected", 0),
+            "creator_recent_transaction_sample_count": int(creator_sample_count),
+            "creator_token_mint_creations_observed": developer_history.get("creator_token_mint_creations_observed"),
+            "creator_history_sample_complete": sample_complete,
+            "cross_token_rug_history_complete": cross_token_complete,
+            "prior_tokens_checked": developer_history.get("prior_tokens_checked", 0),
+            "prior_token_rug_count": prior_rugs,
+            "creator_current_supply_holding_pct": current_holding_pct,
+            "creator_still_holds_large_supply": developer_history.get("creator_still_holds_large_supply"),
+            "old_pool_emptied": old_pool_emptied,
+            "history_unknown_reason": developer_history.get("history_unknown_reason"),
+            "identity_resolution_reason": developer_history.get("identity_resolution_reason"),
+            "identity_resolution_category": developer_history.get("identity_resolution_category"),
+            "rapid_dump_suspected": rapid_dump,
+            "rapid_dump_evidence": developer_history.get("rapid_dump_evidence", []),
+            "pool_removal_suspected": pool_removal,
+            "pool_history_sample_count": developer_history.get("pool_history_sample_count", 0),
+            "observed_adverse_flags": adverse_flags,
+            "score_rule": score_basis,
+            "score_limit": "high score requires explicit confirmed identity and complete cross-token history; RPC samples alone remain partial",
+            "evidence_scope": developer_history.get("evidence_scope"),
+            "rpc_unknown_reasons": developer_history.get("unknown_reasons", []),
             "mint_authority_is_not_deployer_history": onchain.get("mint_authority") is not None,
-        },
-        unknown_reason="Public sources used here do not establish deployer identity and cross-token history.",
-    )
+        }
+        developer_unknown = None
+    developer_module = _module(developer_score, developer_coverage, developer_evidence, unknown_reason=developer_unknown)
     modules = {
         "developer": developer_module,
         "liquidity": liquidity_module,
@@ -394,9 +562,14 @@ def build_observation(
         "holder_distribution": onchain.get("holder_distribution"),
         "holder_count_growth": onchain.get("holder_count_growth"),
         "holder_account_snapshot": onchain.get("holder_account_snapshot"),
+        "holder_token_account_count": onchain.get("holder_token_account_count"),
+        "holder_snapshot_source": onchain.get("holder_snapshot_source"),
         "top_10_token_account_concentration_lower_bound_pct": onchain.get("top_10_token_account_concentration_pct"),
-        "developer_history": None,
+        "developer_history": onchain.get("developer_history"),
         "lp_lock_status": onchain.get("lp_lock_status"),
+        "lp_evidence": onchain.get("lp_evidence"),
+        "pool_swap_facts": onchain.get("volume_facts"),
+        "onchain_rpc_errors": onchain.get("rpc_errors", []),
         "social_links": social_links,
         "websites": websites,
         "active_boosts": _nested_number(pair, "boosts", "active"),
@@ -629,14 +802,22 @@ class SignalScanner:
         *,
         dex_client: DexScreenerClient | None = None,
         rpc_client: SolanaReadOnlyClient | None = None,
+        pump_fun_client: PumpFunClient | None = None,
         quote_fetcher: Callable[..., dict[str, Any]] = fetch_quote,
         priority_fee_estimator: Callable[..., dict[str, Any]] = estimate_priority_fee,
     ):
         self.journal = journal
         self.settings = settings or Settings()
         self.settings.validate()
-        self.dex = dex_client or DexScreenerClient()
-        self.rpc = rpc_client or SolanaReadOnlyClient()
+        self.dex = dex_client or DexScreenerClient(timeout_seconds=10.0, max_retries=0)
+        self.rpc = rpc_client or SolanaReadOnlyClient(
+            timeout_seconds=1.75,
+            max_rounds=1,
+            min_interval_seconds=0.05,
+            min_method_interval_seconds=0.10,
+            cache_path=journal.path.with_name(journal.path.stem + ".rpc-static-cache.json"),
+        )
+        self.pump_fun = pump_fun_client or PumpFunClient(timeout_seconds=6.0)
         self.quote_fetcher = quote_fetcher
         self.priority_fee_estimator = priority_fee_estimator
         self.lock_path = journal.path.with_name(journal.path.name + ".signal.lock")
@@ -656,10 +837,15 @@ class SignalScanner:
         lists: dict[str, list[dict[str, Any]]] = {}
         source_status: dict[str, dict[str, Any]] = {}
         source_errors: dict[str, str] = {}
+        def fetch_source(source_name: str, method_name: str):
+            return source_name, getattr(self.dex, method_name)()
+
+        # These discovery feeds share a free public service and this environment has shown
+        # TLS handshake timeouts when all four are opened simultaneously. Keep them serial;
+        # the large per-mint chain workload is bounded separately and may run in parallel.
         for source_name, method_name in _DISCOVERY_SOURCES:
-            method = getattr(self.dex, method_name)
             try:
-                result = method()
+                _, result = fetch_source(source_name, method_name)
                 items = [item for item in result.pairs if str(item.get("chainId") or "").lower() == "solana"]
                 lists[source_name] = items
                 source_status[source_name] = {
@@ -671,8 +857,33 @@ class SignalScanner:
                 }
             except (MarketDataError, OSError, ValueError) as exc:
                 lists[source_name] = []
-                source_status[source_name] = {"status": "error", "error_type": type(exc).__name__}
+                source_status[source_name] = {"status": "error", "error_type": type(exc).__name__, "error": str(exc)}
                 source_errors[source_name] = type(exc).__name__
+        search_method = getattr(self.dex, "search", None)
+        if callable(search_method):
+            try:
+                result = search_method("raydium")
+                items = []
+                for pair in result.pairs:
+                    if str(pair.get("chainId") or "").lower() != "solana":
+                        continue
+                    base = pair.get("baseToken") if isinstance(pair.get("baseToken"), dict) else {}
+                    mint = base.get("address")
+                    if isinstance(mint, str) and mint.strip():
+                        items.append({"chainId": "solana", "tokenAddress": mint, "links": []})
+                lists["raydium_search"] = items
+                source_status["raydium_search"] = {
+                    "status": "ok", "http_status": result.http_status,
+                    "solana_items": len(items), "source_url": result.source_url,
+                    "response_ms": result.response_ms, "query": "raydium",
+                }
+            except (MarketDataError, OSError, ValueError) as exc:
+                lists["raydium_search"] = []
+                source_status["raydium_search"] = {"status": "error", "error_type": type(exc).__name__, "error": str(exc)}
+                source_errors["raydium_search"] = type(exc).__name__
+        else:
+            lists["raydium_search"] = []
+            source_status["raydium_search"] = {"status": "not_supported"}
         return lists, source_status, source_errors
 
     @staticmethod
@@ -691,7 +902,7 @@ class SignalScanner:
                 if source_name in {"latest_boosts", "top_boosts"}:
                     row["boost_sources"].append(source_name)
         ordered: list[dict[str, Any]] = []
-        source_order = [name for name, _ in _DISCOVERY_SOURCES]
+        source_order = [name for name, _ in _DISCOVERY_SOURCES] + ["raydium_search"]
         positions = {name: 0 for name in source_order}
         while True:
             added = False
@@ -1057,6 +1268,7 @@ class SignalScanner:
         limit = configured_limit if max_mints is None else min(max_mints, configured_limit)
         with self._exclusive():
             started = utc_now()
+            started_clock = time.monotonic()
             initial_events = self.journal.read_events()
             plan_store = PlanStore(self.journal, self.settings)
             plan_status = plan_store.status(now_utc=started)
@@ -1068,8 +1280,7 @@ class SignalScanner:
 
             lists, source_status, source_errors = self._discover()
             discovery_rows = self._discovery_rows(lists)
-            mints_selected = discovery_rows[:limit]
-            discovery_truncated = max(0, len(discovery_rows) - len(mints_selected))
+            discovery_truncated = 0
             filter_reasons: Counter[str] = Counter()
             pools_received = 0
             pools_scanned = 0
@@ -1078,16 +1289,45 @@ class SignalScanner:
             seen_pools: set[str] = set()
             onchain_cache: dict[str, dict[str, Any]] = {}
             rpc_errors: Counter[str] = Counter()
+            pair_lookup: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
+            batch_lookup = getattr(self.dex, "token_pairs_many", None)
+            if callable(batch_lookup):
+                for start_index in range(0, len(discovery_rows), 30):
+                    batch_rows = discovery_rows[start_index:start_index + 30]
+                    batch_mints = [row["mint"] for row in batch_rows]
+                    try:
+                        batch_result = batch_lookup(batch_mints)
+                        pairs_by_mint: dict[str, list[dict[str, Any]]] = {mint: [] for mint in batch_mints}
+                        for item in batch_result.pairs:
+                            base = item.get("baseToken") if isinstance(item.get("baseToken"), dict) else {}
+                            mint = base.get("address")
+                            if mint in pairs_by_mint:
+                                pairs_by_mint[mint].append(item)
+                        for mint in batch_mints:
+                            pair_lookup[mint] = (batch_result, pairs_by_mint[mint])
+                    except (MarketDataError, OSError, ValueError) as exc:
+                        filter_reasons["token_pair_lookup_error"] += len(batch_mints)
+                        for mint in batch_mints:
+                            pair_lookup[mint] = (None, [])
+            else:
+                for row in discovery_rows:
+                    mint = row["mint"]
+                    try:
+                        result = self.dex.token_pairs(mint)
+                        pair_lookup[mint] = (result, result.pairs)
+                    except (MarketDataError, OSError, ValueError):
+                        filter_reasons["token_pair_lookup_error"] += 1
+                        pair_lookup[mint] = (None, [])
 
-            for row in mints_selected:
+            prepared: list[dict[str, Any]] = []
+            for row in discovery_rows:
                 mint = row["mint"]
-                try:
-                    result = self.dex.token_pairs(mint)
-                except (MarketDataError, OSError, ValueError) as exc:
-                    filter_reasons["token_pair_lookup_error"] += 1
+                result, mint_pairs = pair_lookup.get(mint, (None, []))
+                if result is None:
                     continue
-                pools_received += len(result.pairs)
-                for pair in result.pairs:
+                pools_received += len(mint_pairs)
+                valid_pools: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                for pair in mint_pairs:
                     if str(pair.get("chainId") or "").lower() != "solana":
                         filter_reasons["not_solana"] += 1
                         continue
@@ -1103,75 +1343,264 @@ class SignalScanner:
                     checked = screen_pool(pair, mint=mint, settings=self.settings, now_utc=result.response_received_at_utc)
                     if not checked["passed"]:
                         filter_reasons.update(checked["reasons"])
-                        continue
-                    pools_passed += 1
-                    if mint not in onchain_cache:
-                        try:
-                            onchain_cache[mint] = self.rpc.mint_facts(mint)
-                        except (OSError, ValueError, RuntimeError) as exc:
-                            onchain_cache[mint] = {"rpc_errors": [type(exc).__name__]}
-                    facts = onchain_cache[mint]
-                    for error in facts.get("rpc_errors", []) if isinstance(facts.get("rpc_errors"), list) else []:
-                        rpc_errors[str(error)] += 1
-                    observation = build_observation(
-                        pair,
-                        mint=mint,
-                        source_url=result.source_url,
-                        observed_at_utc=result.response_received_at_utc,
-                        onchain=facts,
-                    )
-                    scored = score_candidate(pair, mint=mint, discovery=row, onchain=facts, settings=self.settings)
-                    signal_id = "signal-" + hashlib.sha256(f"solana|{mint}|{pool_address}|{result.response_received_at_utc}".encode()).hexdigest()[:24]
-                    candidate = {
-                        "candidate_id": signal_id,
-                        "signal_id": signal_id,
-                        "mint": mint,
-                        "pool_address": pool_address,
-                        "ticker_display_only": observation.get("ticker_display_only"),
-                        "pair_created_at_utc": checked.get("pool_created_at_utc"),
-                        "pool_age_seconds": checked.get("pool_age_seconds"),
-                        "pool_liquidity_usd": checked.get("pool_liquidity_usd"),
-                        "quote_mint": checked.get("quote_mint"),
-                        "discovery_sources": row.get("sources", []),
-                        "observed_at_utc": observation.get("observed_at_utc"),
-                        "source_url": result.source_url,
-                        "score": scored["total_score"],
-                        "threshold": scored["threshold"],
-                        "threshold_met": scored["threshold_met"],
-                        "known_weight_pct": scored["known_weight_pct"],
-                        "weights_pct": scored["weights_pct"],
-                        "modules": scored["modules"],
-                        "score_basis": scored["score_basis"],
-                        "score_is_conservative_lower_bound": True,
-                        "challenger_decision": "not_run_below_score_threshold",
-                        "challenger_failed_checks": [],
-                        "risk_decision": "not_run",
-                        "position_opened": False,
-                        "position_id": None,
-                        "execution_enabled": False,
+                    else:
+                        pools_passed += 1
+                    valid_pools.append((pair, checked))
+                if not valid_pools:
+                    continue
+                # One highest-liquidity eligible pool per mint avoids duplicate scores for the same token.
+                # Prefer an age/liquidity-passing pool when one exists; otherwise score the best observed
+                # pool as research-only while preserving the hard no-trade screen below.
+                passing_pools = [item for item in valid_pools if item[1]["passed"]]
+                selected_pair, checked = max(
+                    passing_pools or valid_pools,
+                    key=lambda item: _nested_number(item[0], "liquidity", "usd") or -1.0,
+                )
+                prepared.append({
+                    "row": row, "mint": mint, "pair": selected_pair, "checked": checked,
+                    "result": result, "pool_address": checked.get("pool_address"),
+                })
+
+            prepared.sort(key=lambda record: (
+                not bool(record["checked"].get("passed")),
+                -(_nested_number(record["pair"], "liquidity", "usd") or -1.0),
+            ))
+            prepared_all_count = len(prepared)
+            prepared_screen_failed_count = sum(not bool(record["checked"].get("passed")) for record in prepared)
+            prepared = prepared[:limit]
+            discovery_truncated = max(0, prepared_all_count - len(prepared))
+            mints_selected = [record["row"] for record in prepared]
+
+            def collect_scan_facts(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                mint = record["mint"]
+                method = getattr(self.rpc, "scan_facts", None) or getattr(self.rpc, "mint_facts")
+                try:
+                    try:
+                        facts = method(
+                            mint,
+                            pool_address=record["pool_address"],
+                            quote_mint=record["checked"].get("quote_mint"),
+                            pair=record["pair"],
+                        )
+                    except TypeError:
+                        facts = method(mint)
+                    return mint, facts if isinstance(facts, dict) else {"rpc_errors": ["parse failure: RPC fact result was not an object"]}
+                except (OSError, ValueError, RuntimeError) as exc:
+                    return mint, {"rpc_errors": [getattr(exc, "reason", type(exc).__name__)]}
+
+            rpc_eligible_all = [record for record in prepared if record["checked"].get("passed")]
+            rpc_eligible = rpc_eligible_all[:_MAX_ONCHAIN_CANDIDATES_PER_SCAN]
+            rpc_deferred = rpc_eligible_all[_MAX_ONCHAIN_CANDIDATES_PER_SCAN:]
+            for record in prepared:
+                if not record["checked"].get("passed"):
+                    onchain_cache[record["mint"]] = {
+                        "developer_history": {
+                            "identity_resolution_reason": "evidence insufficient: chain evidence skipped because the DexScreener age/liquidity screen failed",
+                            "identity_resolution_category": "evidence_insufficient",
+                            "history_unknown_reason": "DexScreener age/liquidity screen failed; chain lookups were skipped",
+                        },
+                        "holder_unknown_reason": "evidence insufficient: holder RPC skipped because the DexScreener age/liquidity screen failed",
+                        "holder_unknown_reason_category": "evidence_insufficient",
+                        "rpc_errors": [],
                     }
-                    if candidate["threshold_met"]:
-                        # Share Stage 3's state lock and re-read its reservations immediately
-                        # before the quote/gate sequence so concurrent plan changes cannot
-                        # consume the same single paper-desk slot unnoticed.
-                        with plan_store._exclusive():
-                            locked_events = self.journal.read_events()
-                            locked_status = plan_store.status(now_utc=utc_now())
-                            locked_active = _active_positions(locked_events)
-                            gate = self._attempt_open(
-                                candidate,
-                                observation,
-                                active_positions=locked_active,
-                                current_events=locked_events,
-                                allow_new_positions=(not paused and not locked_status.get("paused") and not plan_store.halt_path.exists()),
-                                now_utc=utc_now(),
-                            )
-                            candidate.update(gate)
-                    candidates.append(candidate)
-                    self.journal.append("signal_score", candidate, role="SPOTTER")
-                    if candidate.get("position_opened"):
-                        current_events = self.journal.read_events()
-                        active = _active_positions(current_events)
+            for record in rpc_deferred:
+                onchain_cache[record["mint"]] = {
+                    "developer_history": {
+                        "identity_resolution_reason": f"evidence insufficient: chain creator history lookup deferred by the per-scan cap of {_MAX_ONCHAIN_CANDIDATES_PER_SCAN} prioritized passing candidates",
+                        "identity_resolution_category": "evidence_insufficient",
+                        "history_unknown_reason": "chain creator history lookup deferred by the per-scan workload cap",
+                    },
+                    "holder_unknown_reason": f"evidence insufficient: holder RPC deferred by the per-scan cap of {_MAX_ONCHAIN_CANDIDATES_PER_SCAN} prioritized passing candidates",
+                    "holder_unknown_reason_category": "evidence_insufficient",
+                    "rpc_errors": [],
+                }
+            with ThreadPoolExecutor(max_workers=6) as executor:
+                futures = [executor.submit(collect_scan_facts, record) for record in rpc_eligible]
+                for future in as_completed(futures):
+                    try:
+                        mint, facts = future.result()
+                    except Exception as exc:
+                        mint = next((record["mint"] for record, pending in zip(rpc_eligible, futures) if pending is future), "unknown-mint")
+                        facts = {"rpc_errors": [f"per-mint scan failed: {type(exc).__name__}"]}
+                    onchain_cache[mint] = facts
+
+            def lookup_pump_creator(record: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                mint = record["mint"]
+                try:
+                    result = self.pump_fun.lookup_creator(mint)
+                    if isinstance(result, dict):
+                        return mint, result
+                    return mint, {
+                        "status": "error", "reason": "parse failure: Pump.fun lookup result was not an object",
+                        "reason_category": "parse_failure",
+                    }
+                except (OSError, TimeoutError) as exc:
+                    return mint, {
+                        "status": "error", "reason": f"Pump.fun transport failure: {type(exc).__name__}",
+                        "reason_category": "transport_failure",
+                    }
+                except (ValueError, TypeError) as exc:
+                    return mint, {
+                        "status": "error", "reason": f"Pump.fun parse failure: {type(exc).__name__}",
+                        "reason_category": "parse_failure",
+                    }
+                except Exception as exc:
+                    return mint, {
+                        "status": "error", "reason": f"evidence insufficient: Pump.fun lookup failed ({type(exc).__name__})",
+                        "reason_category": "evidence_insufficient",
+                    }
+
+            pump_lookup: dict[str, dict[str, Any]] = {}
+            pump_candidates = [record for record in prepared if record["checked"].get("passed")]
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = [executor.submit(lookup_pump_creator, record) for record in pump_candidates]
+                for future in as_completed(futures):
+                    mint, result = future.result()
+                    pump_lookup[mint] = result
+
+            for record in prepared:
+                row = record["row"]
+                mint = record["mint"]
+                pair = record["pair"]
+                checked = record["checked"]
+                result = record["result"]
+                pool_address = record["pool_address"]
+                facts = onchain_cache.get(mint, {})
+                pump_result = pump_lookup.get(mint, {
+                    "status": "skipped",
+                    "reason": "evidence insufficient: creator lookup skipped because the DexScreener age/liquidity screen failed",
+                    "reason_category": "evidence_insufficient",
+                })
+                developer_history = facts.get("developer_history")
+                if not isinstance(developer_history, dict):
+                    developer_history = {}
+                    facts["developer_history"] = developer_history
+                chain_candidate = (
+                    developer_history.get("candidate_developer_identity")
+                    or developer_history.get("deployer_identity")
+                    or developer_history.get("pool_creator_identity")
+                )
+                if pump_result.get("status") == "candidate":
+                    developer_history.update({
+                        "platform_creator_candidate_address": pump_result.get("candidate_address"),
+                        "creator_candidate_source_url": pump_result.get("source_url"),
+                        "creator_candidate_lookup_status": "exact_mint_candidate",
+                        "creator_identity_chain_confirmed": bool(chain_candidate),
+                    })
+                    if not chain_candidate:
+                        developer_history.update({
+                            "candidate_developer_identity": pump_result.get("candidate_address"),
+                            "deployer_identity": pump_result.get("candidate_address"),
+                            "developer_identity_confidence": "candidate",
+                            "candidate_identity_source": pump_result.get("source"),
+                            "creator_identity_source_kind": "pumpfun_platform_reported_candidate",
+                            "creator_identity_chain_confirmed": False,
+                            "history_unknown_reason": "evidence insufficient: Pump.fun platform-reported creator has not been matched to the mint initializer or creator history",
+                        })
+                else:
+                    developer_history["creator_candidate_lookup_status"] = pump_result.get("status")
+                    developer_history["creator_candidate_lookup_reason"] = pump_result.get("reason")
+                    developer_history["creator_candidate_lookup_reason_category"] = pump_result.get("reason_category")
+                    if not chain_candidate and pump_result.get("reason"):
+                        developer_history["chain_identity_resolution_reason"] = developer_history.get("identity_resolution_reason")
+                        developer_history["identity_resolution_reason"] = pump_result.get("reason")
+                        developer_history["identity_resolution_category"] = pump_result.get("reason_category")
+                for error in facts.get("rpc_errors", []) if isinstance(facts.get("rpc_errors"), list) else []:
+                    rpc_errors[str(error)] += 1
+
+                prior_count = None
+                for event in reversed(current_events):
+                    if event.get("event_type") != "signal_score" or _is_fixture_event(event):
+                        continue
+                    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                    if payload.get("mint") != mint:
+                        continue
+                    try:
+                        value = int(payload.get("holder_token_account_count"))
+                    except (TypeError, ValueError):
+                        value = 0
+                    if value > 0:
+                        prior_count = value
+                    break
+                current_count = facts.get("holder_token_account_count")
+                growth_pct = None
+                if isinstance(current_count, int) and not isinstance(current_count, bool) and current_count > 0 and prior_count:
+                    growth_pct = round((current_count - prior_count) / prior_count * 100.0, 6)
+                    facts["holder_count_growth"] = growth_pct
+                    distribution = facts.get("holder_distribution")
+                    if isinstance(distribution, dict):
+                        distribution["token_account_count_growth_pct"] = growth_pct
+                        distribution["previous_positive_token_account_count"] = prior_count
+
+                observation = build_observation(
+                    pair,
+                    mint=mint,
+                    source_url=result.source_url,
+                    observed_at_utc=result.response_received_at_utc,
+                    onchain=facts,
+                )
+                scored = score_candidate(pair, mint=mint, discovery=row, onchain=facts, settings=self.settings)
+                signal_id = "signal-" + hashlib.sha256(f"solana|{mint}|{pool_address}|{result.response_received_at_utc}".encode()).hexdigest()[:24]
+                candidate = {
+                    "candidate_id": signal_id,
+                    "signal_id": signal_id,
+                    "mint": mint,
+                    "pool_address": pool_address,
+                    "ticker_display_only": observation.get("ticker_display_only"),
+                    "pair_created_at_utc": checked.get("pool_created_at_utc"),
+                    "pool_age_seconds": checked.get("pool_age_seconds"),
+                    "pool_liquidity_usd": checked.get("pool_liquidity_usd"),
+                    "quote_mint": checked.get("quote_mint"),
+                    "screen_passed": checked.get("passed"),
+                    "screen_reasons": checked.get("reasons", []),
+                    "trade_eligible": bool(checked.get("passed")) and bool(scored["threshold_met"]),
+                    "discovery_sources": row.get("sources", []),
+                    "creator_lookup_status": pump_result.get("status"),
+                    "creator_lookup_reason": pump_result.get("reason"),
+                    "creator_lookup_reason_category": pump_result.get("reason_category"),
+                    "creator_candidate_source_url": pump_result.get("source_url"),
+                    "observed_at_utc": observation.get("observed_at_utc"),
+                    "source_url": result.source_url,
+                    "holder_token_account_count": current_count,
+                    "holder_token_account_count_growth_pct": growth_pct,
+                    "score": scored["total_score"],
+                    "threshold": scored["threshold"],
+                    "threshold_met": scored["threshold_met"],
+                    "known_weight_pct": scored["known_weight_pct"],
+                    "weights_pct": scored["weights_pct"],
+                    "modules": scored["modules"],
+                    "score_basis": scored["score_basis"],
+                    "score_is_conservative_lower_bound": True,
+                    "challenger_decision": "not_run_below_score_or_pool_screen",
+                    "challenger_failed_checks": [],
+                    "risk_decision": "not_run",
+                    "position_opened": False,
+                    "position_id": None,
+                    "execution_enabled": False,
+                }
+                if candidate["trade_eligible"]:
+                    # Share Stage 3's state lock and re-read its reservations immediately
+                    # before the quote/gate sequence so concurrent plan changes cannot
+                    # consume the same single paper-desk slot unnoticed.
+                    with plan_store._exclusive():
+                        locked_events = self.journal.read_events()
+                        locked_status = plan_store.status(now_utc=utc_now())
+                        locked_active = _active_positions(locked_events)
+                        gate = self._attempt_open(
+                            candidate,
+                            observation,
+                            active_positions=locked_active,
+                            current_events=locked_events,
+                            allow_new_positions=(not paused and not locked_status.get("paused") and not plan_store.halt_path.exists()),
+                            now_utc=utc_now(),
+                        )
+                        candidate.update(gate)
+                candidates.append(candidate)
+                self.journal.append("signal_score", candidate, role="SPOTTER")
+                current_events.append({"event_type": "signal_score", "payload": candidate})
+                if candidate.get("position_opened"):
+                    current_events = self.journal.read_events()
+                    active = _active_positions(current_events)
 
             score_values = [float(candidate["score"]) for candidate in candidates]
             bins = {"0-19": 0, "20-39": 0, "40-54": 0, "55-64": 0, "65-74": 0, "75-84": 0, "85-100": 0}
@@ -1179,25 +1608,91 @@ class SignalScanner:
                 key = "0-19" if value < 20 else "20-39" if value < 40 else "40-54" if value < 55 else "55-64" if value < 65 else "65-74" if value < 75 else "75-84" if value < 85 else "85-100"
                 bins[key] += 1
             score_eligible = sum(bool(candidate.get("threshold_met")) for candidate in candidates)
+            screen_qualified = sum(bool(candidate.get("screen_passed")) for candidate in candidates)
+            trade_eligible = sum(bool(candidate.get("trade_eligible")) for candidate in candidates)
             challenger_passed = sum(candidate.get("challenger_decision") == "PASS" for candidate in candidates)
-            shortlist = sum(candidate.get("threshold_met") and candidate.get("challenger_decision") == "PASS" for candidate in candidates)
+            shortlist = sum(candidate.get("trade_eligible") and candidate.get("challenger_decision") == "PASS" for candidate in candidates)
             opened = sum(bool(candidate.get("position_opened")) for candidate in candidates)
+            module_names = ("developer", "liquidity", "holders", "volume", "heat")
+            module_status_counts: dict[str, dict[str, int]] = {name: {"known": 0, "partial": 0, "unknown": 0} for name in module_names}
+            module_unknown_reason_counts: dict[str, Counter[str]] = {name: Counter() for name in module_names}
+            module_unknown_category_counts: dict[str, Counter[str]] = {name: Counter() for name in module_names}
+            module_evidence_gap_counts: dict[str, Counter[str]] = {name: Counter() for name in module_names}
+            for candidate in candidates:
+                modules = candidate.get("modules") if isinstance(candidate.get("modules"), dict) else {}
+                for name in module_names:
+                    module = modules.get(name) if isinstance(modules.get(name), dict) else {}
+                    status = module.get("status") if module.get("status") in {"known", "partial", "unknown"} else "unknown"
+                    module_status_counts[name][status] += 1
+                    evidence = module.get("evidence") if isinstance(module.get("evidence"), dict) else {}
+                    reason = module.get("unknown_reason")
+                    if status == "unknown" and isinstance(reason, str) and reason:
+                        module_unknown_reason_counts[name][reason] += 1
+                        category = evidence.get("unknown_reason_category") or evidence.get("identity_resolution_category") or "evidence_insufficient"
+                        module_unknown_category_counts[name][str(category)] += 1
+                    if name == "developer":
+                        for item in evidence.get("rpc_unknown_reasons", []) if isinstance(evidence.get("rpc_unknown_reasons"), list) else []:
+                            module_evidence_gap_counts[name][str(item)] += 1
+                        history_reason = evidence.get("history_unknown_reason")
+                        if isinstance(history_reason, str) and history_reason:
+                            module_evidence_gap_counts[name][history_reason] += 1
+                        if evidence.get("deployer_identity") is None and evidence.get("pool_creator_identity") is None:
+                            module_evidence_gap_counts[name]["creator identity unresolved"] += 1
+                    elif name == "liquidity":
+                        lp_reason = evidence.get("lp_status_unknown_reason")
+                        if isinstance(lp_reason, str) and lp_reason:
+                            module_evidence_gap_counts[name][lp_reason] += 1
+                    elif name == "holders":
+                        if evidence.get("top10_observed_account_owner_concentration_lower_bound_pct") is None and evidence.get("top_10_token_account_concentration_lower_bound_pct") is None:
+                            module_evidence_gap_counts[name]["top-10 concentration unavailable"] += 1
+                        if evidence.get("escrow_exclusions_verified") is False or evidence.get("pool_and_escrow_exclusions_verified") is False:
+                            module_evidence_gap_counts[name]["escrow/custodian exclusion not fully verifiable via generic RPC"] += 1
+                    elif name == "volume":
+                        sample_reason = evidence.get("sample_unknown_reason")
+                        if isinstance(sample_reason, str) and sample_reason:
+                            module_evidence_gap_counts[name][sample_reason] += 1
+                        if evidence.get("distinct_observed_buyer_addresses_in_sample") is None:
+                            module_evidence_gap_counts[name]["distinct buyer addresses unavailable in parsed pool sample"] += 1
+                    elif name == "heat" and evidence.get("organic_attention"):
+                        module_evidence_gap_counts[name][str(evidence["organic_attention"])] += 1
+            module_unknown_rates = {
+                name: round(counts["unknown"] / len(candidates) * 100.0, 2) if candidates else None
+                for name, counts in module_status_counts.items()
+            }
+            creator_lookup_status_counts: Counter[str] = Counter()
+            creator_lookup_failure_category_counts: Counter[str] = Counter()
+            for candidate in candidates:
+                lookup_status = candidate.get("creator_lookup_status")
+                if isinstance(lookup_status, str):
+                    creator_lookup_status_counts[lookup_status] += 1
+                if lookup_status not in {"candidate", "skipped"}:
+                    category = candidate.get("creator_lookup_reason_category") or "evidence_insufficient"
+                    creator_lookup_failure_category_counts[str(category)] += 1
+            rpc_stats = self.rpc.stats_payload() if hasattr(self.rpc, "stats_payload") else None
             finished = utc_now()
+            duration_seconds = round(time.monotonic() - started_clock, 3)
             summary = {
                 "scan_id": "scan-" + hashlib.sha256(f"{started}|{finished}".encode()).hexdigest()[:20],
                 "started_at_utc": started,
                 "completed_at_utc": finished,
-                "source": "DexScreener public token profiles / profile updates / boosts; not a full chain-wide new-pair feed",
+                "completed": True,
+                "scan_duration_seconds": duration_seconds,
+                "per_mint_rpc_timeout_seconds": getattr(self.rpc, "mint_timeout_seconds", None),
+                "source": "DexScreener public token profiles / profile updates / boosts plus supplemental raydium search; not a full chain-wide new-pair feed",
                 "source_status": source_status,
                 "source_errors": source_errors,
                 "discovery_mints_found": len(discovery_rows),
                 "discovery_mints_selected": len(mints_selected),
+                "discovery_mints_screened": len(discovery_rows),
                 "discovery_mints_truncated": discovery_truncated,
+                "discovery_tokens_with_pair_data": prepared_all_count,
                 "pools_received": pools_received,
                 "pools_scanned": pools_scanned,
                 "pools_passed_age_liquidity": pools_passed,
                 "candidates_scored": len(candidates),
                 "score_eligible_count": score_eligible,
+                "pool_screen_pass_count": screen_qualified,
+                "trade_eligible_count": trade_eligible,
                 "challenger_pass_count": challenger_passed,
                 "shortlist_count": shortlist,
                 "paper_positions_opened": opened,
@@ -1208,6 +1703,20 @@ class SignalScanner:
                 "score_max": max(score_values) if score_values else None,
                 "filter_reasons": dict(filter_reasons),
                 "onchain_rpc_issue_counts": dict(rpc_errors),
+                "rpc_client_stats": rpc_stats,
+                "screened_out_candidates_skipped_onchain": sum(not record["checked"].get("passed") for record in prepared),
+                "all_discovery_screen_failures": prepared_screen_failed_count,
+                "onchain_candidates_eligible": len(rpc_eligible_all),
+                "onchain_candidates_scanned": len(rpc_eligible),
+                "onchain_candidates_deferred_by_scan_cap": len(rpc_deferred),
+                "onchain_candidate_scan_cap": _MAX_ONCHAIN_CANDIDATES_PER_SCAN,
+                "creator_lookup_status_counts": dict(creator_lookup_status_counts),
+                "creator_lookup_failure_category_counts": dict(creator_lookup_failure_category_counts),
+                "module_status_counts": module_status_counts,
+                "module_unknown_rates_pct": module_unknown_rates,
+                "module_unknown_reason_counts": {name: dict(counts) for name, counts in module_unknown_reason_counts.items()},
+                "module_unknown_reason_category_counts": {name: dict(counts) for name, counts in module_unknown_category_counts.items()},
+                "module_evidence_gap_counts": {name: dict(counts) for name, counts in module_evidence_gap_counts.items()},
                 "min_pool_age_seconds": self.settings.min_pool_age_seconds,
                 "min_pool_liquidity_usd": self.settings.min_quote_depth_usd,
                 "signal_score_threshold": self.settings.signal_score_threshold,
@@ -1219,7 +1728,8 @@ class SignalScanner:
                 "wallet_present": False,
                 "signer_present": False,
                 "transaction_requested": False,
-                "note": "DexScreener discovery feeds seed a bounded candidate sample; no documented chain-wide new-pair listing endpoint was used. Unknown evidence earns no score and is not re-normalized.",
+                "sample_policy": "all discovered mints are pair-batched and age/liquidity screened before the score cap; screen-passing mints are prioritized, one best-liquidity pool per mint is scored, and at most six passing mints receive onchain calls; age/liquidity failures never receive chain calls or enter CHALLENGER, risk, quote, or paper-open paths",
+                "note": "DexScreener token-pair batches contain up to 30 mints; static mint facts are cached for 24 hours. Pump.fun exact-mint creator records are platform-reported candidates only, never chain-confirmed deployers. Creator initializer search is bounded to three signature pages; full holder-account enumeration and deep history are deferred. Unknown evidence earns no score and is not re-normalized. Account owners are addresses, not verified people; generic RPC cannot verify every escrow/custodian.",
             }
             event = self.journal.append("signal_scan", summary, role="SPOTTER")
             summary["journal_event_id"] = event.get("event_id")

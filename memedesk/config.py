@@ -46,7 +46,7 @@ class Settings:
     signal_score_threshold: float = 65.0
     signal_stop_loss_pct: float = -14.0
     signal_take_profit_pct: float = 20.0
-    signal_max_mints_per_scan: int = 12
+    signal_max_mints_per_scan: int = 30
 
     execution_enabled: bool = False
     order_preview_only: bool = True
@@ -66,6 +66,8 @@ class Settings:
         for name, value in positive_ints.items():
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if self.signal_max_mints_per_scan > 50:
+            raise ValueError("signal_max_mints_per_scan must not exceed 50")
 
         nonnegative_ints = {
             "max_spread_bps": self.max_spread_bps,

@@ -38,6 +38,16 @@ def pair_fixture(*, mint: str = MINT, liquidity: float = 500_000.0) -> dict:
 
 def complete_onchain_evidence() -> dict:
     return {
+        "developer_history": {
+            "candidate_developer_identity": "ConfirmedDevFixture",
+            "confirmed_developer_identity": "ConfirmedDevFixture",
+            "developer_identity_confidence": "confirmed",
+            "cross_token_rug_history_complete": True,
+            "prior_tokens_checked": 3,
+            "prior_token_rug_count": 0,
+            "creator_current_supply_holding_pct": 0.0,
+            "old_pool_emptied": False,
+        },
         "lp_lock_status": "locked",
         "holder_distribution": {
             "top10_concentration_pct": 10.0,
@@ -47,26 +57,75 @@ def complete_onchain_evidence() -> dict:
     }
 
 
+class FakePumpFun:
+    def lookup_creator(self, mint: str) -> dict:
+        return {
+            "status": "not_found",
+            "reason": "evidence insufficient: fixture has no exact-mint Pump.fun record",
+            "reason_category": "evidence_insufficient",
+        }
+
+
 class ScoreBoundaryTests(unittest.TestCase):
     def test_score_threshold_boundary_and_module_caps(self) -> None:
         pair = pair_fixture()
-        exact = replace(Settings(), signal_score_threshold=69.0)
-        over = replace(Settings(), signal_score_threshold=69.01)
+        exact = replace(Settings(), signal_score_threshold=85.0)
+        over = replace(Settings(), signal_score_threshold=85.01)
         scored = score_candidate(pair, mint=MINT, discovery={"profile": {"links": []}}, onchain=complete_onchain_evidence(), settings=exact)
-        self.assertEqual(scored["total_score"], 69.0)
+        self.assertEqual(scored["total_score"], 85.0)
         self.assertTrue(scored["threshold_met"])
         self.assertFalse(score_candidate(pair, mint=MINT, discovery={"profile": {"links": []}}, onchain=complete_onchain_evidence(), settings=over)["threshold_met"])
         self.assertTrue(all(module["score"] is None or 0 <= module["score"] <= 20 for module in scored["modules"].values()))
-        self.assertIsNone(scored["modules"]["developer"]["score"])
+        self.assertEqual(scored["modules"]["developer"]["score"], 16.0)
 
     def test_module_weights_are_configurable_without_renormalizing_unknown_modules(self) -> None:
         weighted = replace(Settings(), signal_weights={
             "developer": 30.0, "liquidity": 17.5, "holders": 17.5, "volume": 17.5, "heat": 17.5,
         })
         scored = score_candidate(pair_fixture(), mint=MINT, discovery={"profile": {"links": []}}, onchain=complete_onchain_evidence(), settings=weighted)
-        self.assertEqual(scored["total_score"], 60.38)
+        self.assertEqual(scored["total_score"], 84.38)
         self.assertEqual(scored["weights_pct"]["developer"], 30.0)
-        self.assertEqual(scored["known_weight_pct"], 60.38)
+        self.assertGreater(scored["known_weight_pct"], 60.38)
+
+    def test_candidate_developer_with_incomplete_history_gets_only_small_partial_score(self) -> None:
+        scored = score_candidate(pair_fixture(), mint=MINT, onchain={"developer_history": {
+            "candidate_developer_identity": "CandidateDevFixture",
+            "developer_identity_confidence": "candidate",
+            "creator_history_sample_complete": False,
+            "cross_token_rug_history_complete": False,
+            "history_unknown_reason": "creator history page is incomplete",
+        }})
+        module = scored["modules"]["developer"]
+        self.assertEqual(module["status"], "partial")
+        self.assertEqual(module["score"], 2.0)
+        self.assertEqual(module["evidence"]["developer_identity_confidence"], "candidate")
+        self.assertFalse(module["evidence"]["cross_token_rug_history_complete"])
+
+    def test_platform_reported_creator_remains_candidate_and_is_not_chain_confirmed(self) -> None:
+        scored = score_candidate(pair_fixture(), mint=MINT, onchain={"developer_history": {
+            "candidate_developer_identity": "PlatformCreatorFixture",
+            "deployer_identity": "PlatformCreatorFixture",
+            "developer_identity_confidence": "candidate",
+            "candidate_identity_source": "Pump.fun public coin search exact-mint record; platform-reported creator, not chain-confirmed deployer",
+            "creator_identity_source_kind": "pumpfun_platform_reported_candidate",
+            "creator_candidate_source_url": "https://frontend-api-v3.pump.fun/coins/search-unrestricted?searchTerm=fixture",
+            "creator_identity_chain_confirmed": False,
+            "history_unknown_reason": "evidence insufficient: platform creator not matched to mint initializer",
+        }})
+        module = scored["modules"]["developer"]
+        self.assertEqual(module["status"], "partial")
+        self.assertEqual(module["score"], 2.0)
+        self.assertFalse(module["evidence"]["creator_identity_chain_confirmed"])
+        self.assertIn("not chain-confirmed", module["evidence"]["identity_candidate_source"])
+
+    def test_observed_prior_pool_rug_forces_zero_developer_points(self) -> None:
+        scored = score_candidate(pair_fixture(), mint=MINT, onchain={"developer_history": {
+            "candidate_developer_identity": "CandidateDevFixture",
+            "developer_identity_confidence": "candidate",
+            "pool_removal_suspected": True,
+        }})
+        self.assertEqual(scored["modules"]["developer"]["score"], 0.0)
+        self.assertTrue(scored["modules"]["developer"]["evidence"]["observed_adverse_flags"]["pool_removal"])
 
     def test_unknown_holder_and_developer_evidence_never_earns_points(self) -> None:
         pair = pair_fixture(liquidity=100_000)
@@ -81,13 +140,17 @@ class ScoreBoundaryTests(unittest.TestCase):
         self.assertLess(scored["known_weight_pct"], 100)
         self.assertTrue(scored["score_is_conservative_lower_bound"])
 
-    def test_unverified_pool_exclusions_make_holder_distribution_unknown(self) -> None:
+    def test_unverified_escrow_exclusions_allow_only_partial_holder_proxy_score(self) -> None:
         scored = score_candidate(
             pair_fixture(), mint=MINT,
             onchain={"holder_distribution": {"top10_concentration_pct": 5, "holder_count_growth_pct": 100, "pool_and_escrow_exclusions_verified": False}},
         )
-        self.assertIsNone(scored["modules"]["holders"]["score"])
-        self.assertIn("pool/escrow", scored["modules"]["holders"]["unknown_reason"])
+        holders = scored["modules"]["holders"]
+        self.assertEqual(holders["status"], "partial")
+        self.assertEqual(holders["score"], 12.0)
+        self.assertIsNone(holders["evidence"]["verified_top10_holder_concentration_pct"])
+        self.assertFalse(holders["evidence"]["escrow_exclusions_verified"])
+        self.assertEqual(holders["evidence"]["top10_observed_account_owner_concentration_lower_bound_pct"], 5)
 
 
 class PositionRiskTests(unittest.TestCase):
@@ -211,6 +274,12 @@ class PositionRiskTests(unittest.TestCase):
 
 
 class PoolScreenAndScanTests(unittest.TestCase):
+    def test_scan_sample_default_and_public_rpc_safety_cap(self) -> None:
+        self.assertEqual(Settings().signal_max_mints_per_scan, 30)
+        replace(Settings(), signal_max_mints_per_scan=50).validate()
+        with self.assertRaisesRegex(ValueError, "must not exceed 50"):
+            replace(Settings(), signal_max_mints_per_scan=51).validate()
+
     def test_pool_screen_requires_chain_age_and_configured_liquidity(self) -> None:
         pair = pair_fixture(liquidity=50_000)
         passed = screen_pool(pair, mint=MINT, now_utc=NOW_ISO)
@@ -219,6 +288,120 @@ class PoolScreenAndScanTests(unittest.TestCase):
         rejected = screen_pool(pair, mint=MINT, now_utc=NOW_ISO)
         self.assertFalse(rejected["passed"])
         self.assertIn("liquidity_below_minimum", rejected["reasons"])
+
+    def test_full_discovery_set_is_batch_screened_before_passing_pool_is_prioritized(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        low_mint = "LowLiquidityFixture1111111111111111111111111111"
+        mid_mint = "MidLiquidityFixture1111111111111111111111111111"
+        high_mint = "HighLiquidityFixture11111111111111111111111111"
+
+        def market_pair(mint: str, pool: str, liquidity: float, age_seconds: int) -> dict:
+            return {
+                "chainId": "solana", "dexId": "fixture-dex", "pairAddress": pool,
+                "baseToken": {"address": mint, "symbol": "FIX"},
+                "quoteToken": {"address": USDC_SOLANA_MINT, "symbol": "USDC"},
+                "pairCreatedAt": int((now - timedelta(seconds=age_seconds)).timestamp() * 1000),
+                "liquidity": {"usd": liquidity}, "txns": {"h1": {"buys": 2, "sells": 1}},
+                "volume": {"h1": 5_000}, "info": {"socials": [], "websites": []},
+            }
+
+        pairs = {
+            low_mint: market_pair(low_mint, "PoolLowFixture", 49_999, 3_600),
+            mid_mint: market_pair(mid_mint, "PoolMidFixture", 100_000, 3_600),
+            high_mint: market_pair(high_mint, "PoolHighFixture", 700_000, 3_600),
+        }
+
+        def result(items, url):
+            return SimpleNamespace(pairs=items, http_status=200, source_url=url, response_ms=1.0, response_received_at_utc=stamp)
+
+        class FakeDex:
+            batched_mints = []
+            def latest_token_profiles(self): return result([{"chainId": "solana", "tokenAddress": low_mint}], "fixture://profiles")
+            def recent_token_profiles(self): return result([{"chainId": "solana", "tokenAddress": mid_mint}], "fixture://updates")
+            def latest_token_boosts(self): return result([], "fixture://boosts")
+            def top_token_boosts(self): return result([], "fixture://top-boosts")
+            def search(self, query):
+                self.assert_query = query
+                return result([pairs[high_mint]], "fixture://search-raydium")
+            def token_pairs_many(self, mints):
+                self.batched_mints.extend(mints)
+                return result([pairs[mint] for mint in mints if mint in pairs], "fixture://batch")
+
+        class FakeRpc:
+            calls = []
+            def mint_facts(self, mint, **kwargs):
+                self.calls.append(mint)
+                return {"rpc_errors": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = EventJournal(Path(directory) / "events.jsonl")
+            dex = FakeDex()
+            rpc = FakeRpc()
+            scanner = SignalScanner(
+                journal, replace(Settings(), signal_max_mints_per_scan=1),
+                dex_client=dex, rpc_client=rpc, pump_fun_client=FakePumpFun(),
+                quote_fetcher=lambda *args, **kwargs: self.fail("score cap and below-threshold fixtures must not request quotes"),
+            )
+            summary = scanner.scan_once(max_mints=1)
+            scored = next(event["payload"] for event in journal.read_events() if event["event_type"] == "signal_score")
+            self.assertEqual(set(dex.batched_mints), {low_mint, mid_mint, high_mint})
+            self.assertEqual(dex.assert_query, "raydium")
+            self.assertEqual(summary["discovery_mints_screened"], 3)
+            self.assertEqual(summary["discovery_tokens_with_pair_data"], 3)
+            self.assertEqual(summary["all_discovery_screen_failures"], 1)
+            self.assertEqual(summary["discovery_mints_truncated"], 2)
+            self.assertEqual(summary["candidates_scored"], 1)
+            self.assertEqual(scored["mint"], high_mint)
+            self.assertEqual(rpc.calls, [high_mint])
+            self.assertEqual(summary["onchain_candidates_scanned"], 1)
+
+    def test_scan_caps_chain_work_at_six_passing_tokens(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        mints = [f"BoundedCandidateMint{index}111111111111111111111111" for index in range(8)]
+        pairs = []
+        for index, mint in enumerate(mints):
+            pairs.append({
+                "chainId": "solana", "dexId": "fixture-dex", "pairAddress": f"BoundedPool{index}",
+                "baseToken": {"address": mint, "symbol": "FIX"},
+                "quoteToken": {"address": USDC_SOLANA_MINT, "symbol": "USDC"},
+                "pairCreatedAt": int((now - timedelta(hours=1)).timestamp() * 1000),
+                "liquidity": {"usd": 100_000 + index}, "txns": {"h1": {"buys": 2, "sells": 1}},
+                "volume": {"h1": 5_000}, "info": {"socials": [], "websites": []},
+            })
+
+        def result(items, url):
+            return SimpleNamespace(pairs=items, http_status=200, source_url=url, response_ms=1.0, response_received_at_utc=stamp)
+
+        class FakeDex:
+            def latest_token_profiles(self): return result([{"chainId": "solana", "tokenAddress": mint} for mint in mints], "fixture://profiles")
+            def recent_token_profiles(self): return result([], "fixture://updates")
+            def latest_token_boosts(self): return result([], "fixture://boosts")
+            def top_token_boosts(self): return result([], "fixture://top-boosts")
+            def search(self, query): return result([], "fixture://search")
+            def token_pairs_many(self, requested): return result([pair for pair in pairs if pair["baseToken"]["address"] in requested], "fixture://batch")
+
+        class FakeRpc:
+            calls = []
+            def mint_facts(self, mint, **kwargs):
+                self.calls.append(mint)
+                return {"rpc_errors": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = EventJournal(Path(directory) / "events.jsonl")
+            rpc = FakeRpc()
+            scanner = SignalScanner(
+                journal, replace(Settings(), signal_max_mints_per_scan=8),
+                dex_client=FakeDex(), rpc_client=rpc, pump_fun_client=FakePumpFun(),
+                quote_fetcher=lambda *args, **kwargs: self.fail("fixtures must not request quotes"),
+            )
+            summary = scanner.scan_once(max_mints=8)
+            self.assertEqual(summary["candidates_scored"], 8)
+            self.assertEqual(summary["onchain_candidates_eligible"], 8)
+            self.assertEqual(summary["onchain_candidates_scanned"], 6)
+            self.assertEqual(summary["onchain_candidates_deferred_by_scan_cap"], 2)
+            self.assertEqual(len(rpc.calls), 6)
 
     def test_scan_journals_counts_and_respects_configured_mint_cap(self) -> None:
         now = datetime.now(timezone.utc)
@@ -245,19 +428,86 @@ class PoolScreenAndScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             journal = EventJournal(Path(directory) / "events.jsonl")
             settings = replace(Settings(), signal_max_mints_per_scan=1)
-            scanner = SignalScanner(journal, settings, dex_client=FakeDex(), rpc_client=FakeRpc(), quote_fetcher=lambda *a, **k: self.fail("unexpected quote"))
+            scanner = SignalScanner(journal, settings, dex_client=FakeDex(), rpc_client=FakeRpc(), pump_fun_client=FakePumpFun(), quote_fetcher=lambda *a, **k: self.fail("unexpected quote"))
             summary = scanner.scan_once(max_mints=99)
             self.assertEqual(summary["discovery_mints_selected"], 1)
             self.assertEqual(summary["pools_received"], 1)
             self.assertEqual(summary["pools_scanned"], 1)
             self.assertEqual(summary["pools_passed_age_liquidity"], 1)
             self.assertEqual(summary["candidates_scored"], 1)
+            self.assertEqual(summary["pool_screen_pass_count"], 1)
+            self.assertEqual(summary["trade_eligible_count"], 0)
             self.assertEqual(summary["shortlist_count"], 0)
+            self.assertEqual(summary["module_status_counts"]["developer"]["unknown"], 1)
+            self.assertEqual(summary["module_unknown_rates_pct"]["developer"], 100.0)
+            self.assertIn("creator identity unresolved", summary["module_evidence_gap_counts"]["developer"])
             events = journal.read_events()
             self.assertEqual(events[-1]["event_type"], "signal_scan")
             self.assertEqual(events[-1]["payload"]["scan_id"], summary["scan_id"])
             self.assertEqual(events[-2]["event_type"], "signal_score")
             self.assertTrue(journal.verify()["ok"])
+
+    def test_rejected_pool_is_scored_without_onchain_rpc_or_quote(self) -> None:
+        now = datetime.now(timezone.utc)
+        stamp = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        profile = {"chainId": "solana", "tokenAddress": MINT, "links": []}
+        pair = pair_fixture(liquidity=100_000)
+        pair["pairCreatedAt"] = int((now - timedelta(seconds=300)).timestamp() * 1000)
+
+        def result(items, url):
+            return SimpleNamespace(pairs=items, http_status=200, source_url=url, response_ms=1.0, response_received_at_utc=stamp)
+
+        class FakeDex:
+            def latest_token_profiles(self): return result([profile], "fixture://profiles")
+            def recent_token_profiles(self): return result([], "fixture://updates")
+            def latest_token_boosts(self): return result([], "fixture://boosts")
+            def top_token_boosts(self): return result([], "fixture://top-boosts")
+            def token_pairs(self, mint): return result([pair], "fixture://pairs")
+
+        class FakeRpc:
+            calls = []
+            def mint_facts(self, mint, **kwargs):
+                self.calls.append(mint)
+                return {
+                    "developer_history": {
+                        "deployer_identity": "CreatorFixture", "pool_creator_identity": "PoolCreatorFixture",
+                        "creator_recent_transaction_sample_count": 5, "creator_token_mint_creations_observed": 1,
+                        "rapid_dump_suspected": False, "pool_removal_suspected": False,
+                    },
+                    "lp_lock_status": "burned",
+                    "holder_distribution": {
+                        "top10_concentration_pct": 5, "holder_count_growth_pct": 100,
+                        "pool_and_escrow_exclusions_verified": True,
+                    },
+                    "volume_facts": {
+                        "sampled_swap_transactions": 10, "distinct_observed_buyer_addresses": 5,
+                        "distinct_observed_seller_addresses": 5, "wash_suspicion_ratio": 0,
+                        "wash_estimate": "fixture",
+                    },
+                    "rpc_errors": [],
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            journal = EventJournal(Path(directory) / "events.jsonl")
+            scanner = SignalScanner(
+                journal, replace(Settings(), signal_max_mints_per_scan=1),
+                dex_client=FakeDex(), rpc_client=FakeRpc(),
+                pump_fun_client=FakePumpFun(),
+                quote_fetcher=lambda *args, **kwargs: self.fail("screen-rejected candidate must not request a quote"),
+            )
+            summary = scanner.scan_once()
+            scored_event = next(event["payload"] for event in journal.read_events() if event["event_type"] == "signal_score")
+            self.assertLess(scored_event["score"], 65.0)
+            self.assertFalse(scored_event["threshold_met"])
+            self.assertFalse(scored_event["screen_passed"])
+            self.assertFalse(scored_event["trade_eligible"])
+            self.assertEqual(scored_event["challenger_decision"], "not_run_below_score_or_pool_screen")
+            self.assertEqual(FakeRpc.calls, [])
+            self.assertIn("skipped because the DexScreener age/liquidity screen failed", scored_event["modules"]["developer"]["unknown_reason"])
+            self.assertEqual(summary["screened_out_candidates_skipped_onchain"], 1)
+            self.assertEqual(summary["trade_eligible_count"], 0)
+            self.assertEqual(summary["shortlist_count"], 0)
+            self.assertFalse(scored_event["execution_enabled"])
 
     def test_dashboard_payload_exposes_latest_scan_candidates_and_floating_pnl(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

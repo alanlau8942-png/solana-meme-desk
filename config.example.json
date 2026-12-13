@@ -35,7 +35,7 @@
   "signal_score_threshold": 65,
   "signal_stop_loss_pct": -14,
   "signal_take_profit_pct": 20,
-  "signal_max_mints_per_scan": 12,
+  "signal_max_mints_per_scan": 30,
   "execution_enabled": false,
   "order_preview_only": true,
   "report_channel": "stdout/local"

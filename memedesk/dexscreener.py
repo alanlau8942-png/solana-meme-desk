@@ -62,6 +62,13 @@ class DexScreenerClient:
             raise ValueError("mint must be a non-empty address without whitespace")
         return self._get(f"/token-pairs/v1/solana/{quote(mint.strip(), safe='')}")
 
+    def token_pairs_many(self, mints: list[str]) -> FetchResult:
+        addresses = list(dict.fromkeys(mint.strip() for mint in mints if isinstance(mint, str) and mint.strip()))
+        if not addresses or len(addresses) > 30 or any(any(ch.isspace() for ch in mint) for mint in addresses):
+            raise ValueError("token_pairs_many requires 1–30 mint addresses without whitespace")
+        address_path = quote(",".join(addresses), safe=",")
+        return self._get(f"/tokens/v1/solana/{address_path}")
+
     def latest_token_profiles(self) -> FetchResult:
         return self._get("/token-profiles/latest/v1")
 
@@ -131,7 +138,9 @@ class DexScreenerClient:
             except (URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
-                    raise MarketDataError(f"DexScreener request failed: {type(exc).__name__}", source_url=source_url) from exc
+                    reason = getattr(exc, "reason", None)
+                    detail = f": {reason}" if reason else ""
+                    raise MarketDataError(f"DexScreener request failed: {type(exc).__name__}{detail}", source_url=source_url) from exc
                 time.sleep(min(0.25 * (attempt + 1), 1.0))
 
         raise MarketDataError(
